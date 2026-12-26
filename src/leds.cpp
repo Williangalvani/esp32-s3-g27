@@ -1,4 +1,5 @@
 #include "leds.h"
+#include <algorithm>
 #include <cstring>
 #include "esp_rom_sys.h"
 
@@ -10,7 +11,9 @@ const char* LedController::TAG = "LED_CTRL";
 #define LED_TASK_PRIORITY 5
 
 // Task periods
-#define LED_UPDATE_PERIOD_MS 100     // Update LEDs every 100ms for smoother animation
+#define LED_UPDATE_PERIOD_MS 5       // Check for LED changes every 5ms (RPM LEDs need low latency)
+#define LED_ANIMATION_PERIOD_MS 100  // Step of the demo animations
+#define LED_REFRESH_PERIOD_MS 500    // Re-send the pattern periodically even if unchanged
 #define SHIFT_CLOCK_TIMEOUT_MS 100   // Timeout for acquiring shift clock semaphore
 
 /*
@@ -18,12 +21,13 @@ const char* LedController::TAG = "LED_CTRL";
  */
 
 LedController::LedController() : 
-    initialized(false), 
+    initialized(false),
+    led_state(0),
+    shown_state(0),
     led_task_handle(nullptr),
     pattern_counter(0),
     blink_mode(true),
-    current_mode(LED_MODE_SINGLE_SCAN) {
-    memset(led_state, 0, sizeof(led_state));
+    current_mode(LED_MODE_STATIC) { // all off until the host sets the RPM LEDs
 }
 
 LedController::~LedController() {
@@ -64,23 +68,32 @@ void LedController::set_led(uint8_t led_num, bool state) {
         return;
     }
     
-    uint8_t byte_idx = led_num / 8;
-    uint8_t bit_pos = led_num % 8;
-    
+    uint16_t mask = (uint16_t)(1u << led_num);
     if (state) {
-        led_state[byte_idx] |= (1 << bit_pos);
+        led_state.fetch_or(mask);
     } else {
-        led_state[byte_idx] &= ~(1 << bit_pos);
+        led_state.fetch_and((uint16_t)~mask);
     }
 }
 
 void LedController::set_all_leds(uint16_t led_pattern) {
-    led_state[0] = led_pattern & 0xFF;
-    led_state[1] = (led_pattern >> 8) & 0xFF;
+    led_state.store(led_pattern);
 }
 
 void LedController::clear_all_leds() {
-    memset(led_state, 0, sizeof(led_state));
+    led_state.store(0);
+}
+
+void LedController::set_rpm_pattern(uint8_t pattern) {
+    uint16_t leds = 0;
+    for (int i = 0; i < NUM_LEDS / 2; i++) {
+        if (pattern & (1 << i)) {
+            leds |= (uint16_t)(1u << i);                  // from one end
+            leds |= (uint16_t)(1u << (NUM_LEDS - 1 - i)); // mirrored from the other end
+        }
+    }
+    current_mode.store(LED_MODE_STATIC);
+    led_state.store(leds);
 }
 
 void LedController::update_leds() {
@@ -90,6 +103,9 @@ void LedController::update_leds() {
         return;
     }
     
+    const uint16_t state = led_state.load();
+    const uint8_t bytes[2] = {(uint8_t)(state & 0xFF), (uint8_t)(state >> 8)};
+
     // Pull latch low to begin data transfer
     gpio_set_level(LED_LATCH_CLOCK_PIN, 0);
     
@@ -97,7 +113,7 @@ void LedController::update_leds() {
     for (int i = 1; i >= 0; i--) {
         for (int bit = 7; bit >= 0; bit--) {
             // Set data bit
-            gpio_set_level(LED_DATA_PIN, (led_state[i] >> bit) & 0x01);
+            gpio_set_level(LED_DATA_PIN, (bytes[i] >> bit) & 0x01);
             
             // Pulse the shared shift clock
             gpio_set_level(SHARED_SHIFT_CLOCK_PIN, 1);
@@ -114,6 +130,7 @@ void LedController::update_leds() {
     
     // Release the shared shift clock
     release_shift_clock();
+    shown_state = state;
 }
 
 // Single LED scanning back and forth
@@ -198,14 +215,20 @@ void LedController::update_binary_count_pattern() {
 
 void LedController::led_task_func(void* pvParameters) {
     LedController* led_ctrl = static_cast<LedController*>(pvParameters);
-    const TickType_t xDelay = pdMS_TO_TICKS(LED_UPDATE_PERIOD_MS);
+    const TickType_t xDelay = std::max<TickType_t>(1, pdMS_TO_TICKS(LED_UPDATE_PERIOD_MS));
+    const TickType_t animation_period = pdMS_TO_TICKS(LED_ANIMATION_PERIOD_MS);
+    const TickType_t refresh_period = pdMS_TO_TICKS(LED_REFRESH_PERIOD_MS);
+    TickType_t last_animation = xTaskGetTickCount();
+    TickType_t last_refresh = xTaskGetTickCount();
     
     ESP_LOGI(led_ctrl->TAG, "LED task started");
     
     while (true) {
-        if (led_ctrl->blink_mode) {
+        TickType_t now = xTaskGetTickCount();
+        if (led_ctrl->blink_mode && (now - last_animation) >= animation_period) {
+            last_animation = now;
             // Update pattern based on current mode
-            switch (led_ctrl->current_mode) {
+            switch (led_ctrl->current_mode.load()) {
                 case LED_MODE_OFF:
                     led_ctrl->clear_all_leds();
                     break;
@@ -223,7 +246,7 @@ void LedController::led_task_func(void* pvParameters) {
                     break;
                 
                 case LED_MODE_STATIC:
-                    // Do nothing, external code controls the LEDs
+                    // Do nothing, external code (the host) controls the LEDs
                     break;
                 
                 default:
@@ -233,8 +256,11 @@ void LedController::led_task_func(void* pvParameters) {
             }
         }
         
-        // Always update LEDs regardless of mode
-        led_ctrl->update_leds();
+        // Shift the pattern out when it changed, and periodically anyway
+        if (led_ctrl->led_state.load() != led_ctrl->shown_state || (now - last_refresh) >= refresh_period) {
+            last_refresh = now;
+            led_ctrl->update_leds();
+        }
         
         // Wait for next cycle
         vTaskDelay(xDelay);
@@ -280,7 +306,7 @@ void LedController::set_mode(led_mode_t mode) {
         return;
     }
     
-    current_mode = mode;
+    current_mode.store(mode);
     ESP_LOGI(TAG, "LED mode set to: %d", mode);
     
     // Reset pattern counters when mode changes
@@ -288,11 +314,11 @@ void LedController::set_mode(led_mode_t mode) {
 }
 
 led_mode_t LedController::get_mode() const {
-    return current_mode;
+    return current_mode.load();
 }
 
 void LedController::next_mode() {
     // Cycle to next mode
-    led_mode_t next = static_cast<led_mode_t>((current_mode + 1) % LED_MODE_MAX);
+    led_mode_t next = static_cast<led_mode_t>((current_mode.load() + 1) % LED_MODE_MAX);
     set_mode(next);
 } 

@@ -8,8 +8,10 @@ static const char *TAG = "wheel_ctrl";
 
 // Constructor
 WheelController::WheelController(FfbController* ffb)
-    : pcnt_unit(nullptr), 
-    current_position(WHEEL_CENTER_POS), 
+    : homed(false),
+    homing_done(nullptr),
+    pcnt_unit(nullptr),
+    current_position(WHEEL_CENTER_POS),
     target_position(WHEEL_CENTER_POS),
     ffb_controller(ffb),
     motor_enabled(false),
@@ -17,18 +19,19 @@ WheelController::WheelController(FfbController* ffb)
     left_most(0),
     right_most(0),
     center(0),
-    range(0),
+    half_span(0),
+    monitor_task_handle(nullptr),
+    homing_task_handle(nullptr),
+    range_lock(portMUX_INITIALIZER_UNLOCKED),
     wheel_range(WHEEL_RANGE),
     wheel_range_normalized(1.0f),
-    monitor_task_handle(nullptr),
     p_gain(0.1f),
     i_gain(0.01f),
     d_gain(0.05f),
     integral_error(0),
     previous_error(0),
     deadzone(100),
-    max_integral(1000),
-    initialized(false)
+    max_integral(1000)
 {
 }
 
@@ -36,6 +39,10 @@ WheelController::WheelController(FfbController* ffb)
 WheelController::~WheelController() {
     // Make sure we clean up
     stop_monitoring();
+    if (homing_task_handle != nullptr) {
+        vTaskDelete(homing_task_handle);
+        homing_task_handle = nullptr;
+    }
     
     // Disable motor
     enable_motor(false);
@@ -51,6 +58,9 @@ WheelController::~WheelController() {
 // Initialize hardware
 void WheelController::init() {
     ESP_LOGI(TAG, "Initializing wheel controller");
+    if (homing_done == nullptr) {
+        homing_done = xSemaphoreCreateBinary();
+    }
     setup_encoder();
     setup_motor();
 }
@@ -143,29 +153,31 @@ void WheelController::setup_motor() {
 
 // Get the current encoder count (raw position)
 int32_t WheelController::get_encoder_count() {
-    int value;
+    int value = 0;
     pcnt_unit_get_count(pcnt_unit, &value);
     return value;
 }
 
 // Read current position from encoder
 int16_t WheelController::get_position() {
-    int raw_count;
+    int raw_count = 0;
     pcnt_unit_get_count(pcnt_unit, &raw_count);
     current_position = static_cast<int16_t>(raw_count);
     return current_position;
 }
 
-// Get position normalized to -1.0 to 1.0 range
+// Position over the full physical travel, -1.0 (left end) .. 1.0 (right end).
+// The sign of half_span absorbs the encoder polarity: left() drives towards
+// left_most, whichever direction the encoder counts.
 float WheelController::get_position_zero_centered() {
-    if (range == 0) {
-        return 0.0f; // If not homed yet, return center position
+    if (!homed.load() || half_span == 0) {
+        return 0.0f; // Not homed yet: report the centre
     }
-    float position = -((float)get_encoder_count() - center) / range;
+    float position = ((float)get_encoder_count() - (float)center) / (float)half_span;
     return std::clamp(position, -1.0f, 1.0f);
 }
 
-// Same as get_position_zero_centered but can be scaled by wheel_range_normalized
+// Same as get_position_zero_centered (range scaling is done by the users)
 float WheelController::get_position_zero_centered_normalized() {
     return get_position_zero_centered();
 }
@@ -173,7 +185,7 @@ float WheelController::get_position_zero_centered_normalized() {
 // Set target position for position-based force feedback
 void WheelController::set_target_position(int16_t position) {
     target_position = position;
-    
+
     // PID control will be done in the monitor task
 }
 
@@ -201,65 +213,97 @@ void WheelController::stop() {
     ledc_update_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_B);
 }
 
-// Move with proportional force (-1.0 to 1.0)
-void WheelController::move(float force) {
-    if (!initialized) {
-        ESP_LOGW(TAG, "Wheel controller not initialized");
+// Raw proportional motor output, -1.0 (left) .. 1.0 (right).
+// A fixed PWM offset compensates the static friction of the motor/gears; the
+// rest of the PWM range is mapped linearly so that full force (1.0) is
+// reached exactly at 1.0 instead of saturating early.
+void WheelController::drive(float force) {
+    static const int kFrictionOffset = 50;   // Minimum PWM to overcome static friction
+    static const float kDeadBand = 0.01f;    // |force| below this stops the motor
+
+    if (!std::isfinite(force)) {
+        force = 0.0f;
+    }
+    force = std::clamp(force, -1.0f, 1.0f);
+
+    float magnitude = std::fabs(force);
+    if (magnitude < kDeadBand) {
+        stop();
         return;
     }
-    // Constrain force to be between -1 and 1
-    if (force > 1.0f) force = 1.0f;
-    if (force < -1.0f) force = -1.0f;
-    
-    // Calculate PWM value (0-255) based on the absolute value of force
-    int pwm = std::abs(force) * 255.0f;
-    int deadband = 50; // Minimum PWM to overcome static friction
-    
-    // Ensure we don't exceed 255 when adding deadband
-    int pwm_with_deadband = std::min(deadband + pwm, 255);
-    
-    if (force > 0.01f) {
-        // Move right with proportional speed
+
+    int pwm = kFrictionOffset + (int)lroundf(magnitude * (255 - kFrictionOffset));
+    pwm = std::min(pwm, 255);
+
+    if (force > 0.0f) {
+        // Move right
         ledc_set_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_A, 0);
         ledc_update_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_A);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_B, pwm_with_deadband);
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_B, pwm);
         ledc_update_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_B);
-        ESP_LOGD(TAG, "Move right: force %.2f, PWM %d", force, pwm_with_deadband);
-    } else if (force < -0.01f) {
-        // Move left with proportional speed
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_A, pwm_with_deadband);
+    } else {
+        // Move left
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_A, pwm);
         ledc_update_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_A);
         ledc_set_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_B, 0);
         ledc_update_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL_B);
-        ESP_LOGD(TAG, "Move left: force %.2f, PWM %d", force, pwm_with_deadband);
-    } else {
-        // Stop the motor
-        stop();
-        ESP_LOGD(TAG, "Move stop: force too small");
     }
 }
 
-// Move wheel to the center position
-void WheelController::move_to_center() {
-    if (center == 0 || range == 0) {
-        ESP_LOGW(TAG, "Cannot move to center: Home not calibrated");
+// Move with proportional force (-1.0 left .. 1.0 right). Silently ignored
+// until homing has completed (this is called from the FFB loop).
+void WheelController::move(float force) {
+    if (!homed.load()) {
         return;
     }
-    
-    ESP_LOGI(TAG, "Moving to center position: %d", center);
-    
-    // Loop until we're close to center
-    while (std::abs(get_encoder_count() - center) > 10) {
-        if (get_encoder_count() < center) {
-            left();
+    drive(force);
+}
+
+// Proportional move to the centre position found by homing.
+// Returns false on timeout (the motor is stopped in every case).
+bool WheelController::move_to_center(uint32_t timeout_ms) {
+    if (half_span == 0) {
+        ESP_LOGW(TAG, "Cannot move to center: Home not calibrated");
+        return false;
+    }
+
+    static const float kP = 2.0f;           // power per unit of normalized error
+    static const float kMaxPower = 0.45f;   // limit the centring speed
+    static const int kSettleSamples = 10;   // consecutive samples within tolerance
+    static const TickType_t kPeriod = std::max<TickType_t>(1, pdMS_TO_TICKS(5));
+
+    // Tolerance: 10 counts (as before) or 0.5 % of the half travel
+    const float tolerance = std::max(10.0f / std::abs((float)half_span), 0.005f);
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+    int settled = 0;
+
+    ESP_LOGI(TAG, "Moving to center position: %ld", (long)center);
+
+    while (true) {
+        float error = ((float)get_encoder_count() - (float)center) / (float)half_span; // + = right of centre
+        if (std::fabs(error) <= tolerance) {
+            stop();
+            if (++settled >= kSettleSamples) {
+                break;
+            }
         } else {
-            right();
+            settled = 0;
+            drive(std::clamp(-kP * error, -kMaxPower, kMaxPower));
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+
+        if ((xTaskGetTickCount() - start) > timeout) {
+            stop();
+            ESP_LOGW(TAG, "Centering timed out at position %ld (center %ld)",
+                     (long)get_encoder_count(), (long)center);
+            return false;
+        }
+        vTaskDelay(kPeriod);
     }
     stop();
-    
-    ESP_LOGI(TAG, "Reached center position: %d", get_encoder_count());
+
+    ESP_LOGI(TAG, "Reached center position: %ld", (long)get_encoder_count());
+    return true;
 }
 
 // Set motor force directly (-100 to 100 percentage)
@@ -366,110 +410,158 @@ void WheelController::set_pid_params(float p, float i, float d) {
     ESP_LOGI(TAG, "PID parameters updated: P=%.2f, I=%.2f, D=%.2f", p, i, d);
 }
 
-// Set the wheel rotation range in degrees
+// Set the wheel rotation range in degrees (EXT_CMD 0x81 / 0x02 / 0x03).
+// The protocol clips the range to 40..900 (protocol.pdf 3.3.9).
 void WheelController::set_wheel_range(uint16_t new_range) {
-    wheel_range = new_range;
-    wheel_range_normalized = wheel_range / 900.0f;
-    ffb_controller->set_wheel_range_normalized(wheel_range_normalized);
-    ESP_LOGI(TAG, "Wheel range set to %d degrees (normalized: %.2f)", new_range, wheel_range_normalized);
+    uint16_t clipped = std::clamp<uint16_t>(new_range, WHEEL_RANGE_MIN, WHEEL_RANGE_MAX);
+    float normalized = clipped / 900.0f;
+
+    portENTER_CRITICAL(&range_lock);
+    wheel_range = clipped;
+    wheel_range_normalized = normalized;
+    portEXIT_CRITICAL(&range_lock);
+
+    if (ffb_controller != nullptr) {
+        ffb_controller->set_wheel_range_normalized(normalized);
+    }
+    ESP_LOGD(TAG, "Wheel range set to %u degrees", (unsigned)clipped);
 }
 
-// Run the homing procedure to calibrate the wheel's range of motion
+float WheelController::get_wheel_range() {
+    portENTER_CRITICAL(&range_lock);
+    float range = wheel_range;
+    portEXIT_CRITICAL(&range_lock);
+    return range;
+}
+
+// Start the (asynchronous) homing procedure. The FFB loop is started by the
+// homing task once the travel has been calibrated; use wait_for_homing() to
+// block until it has finished.
 void WheelController::home() {
+    if (homing_task_handle != nullptr) {
+        ESP_LOGW(TAG, "Homing already running");
+        return;
+    }
     ESP_LOGI(TAG, "Starting homing procedure");
-    
+
     // Start by disabling any existing monitoring
     stop_monitoring();
-    
-    // Create a separate homing task
-    TaskHandle_t homing_task_handle = NULL;
+    homed.store(false);
+    if (homing_done != nullptr) {
+        xSemaphoreTake(homing_done, 0); // clear a stale completion
+    }
+
     xTaskCreate(homing_task_func, "wheel_home", 4096, this, 5, &homing_task_handle);
-    
-    // Wait for the homing task to complete
-    vTaskDelay(pdMS_TO_TICKS(500)); // Give it time to start
+}
+
+bool WheelController::wait_for_homing(TickType_t timeout) {
+    if (homing_done == nullptr) {
+        return false;
+    }
+    if (xSemaphoreTake(homing_done, timeout) == pdTRUE) {
+        xSemaphoreGive(homing_done); // keep it signalled for other waiters
+        return true;
+    }
+    return false;
+}
+
+// Drive (at full power, as before) towards one end stop until the encoder
+// stops changing. Gives up after kLimitTimeoutMs.
+bool WheelController::find_limit(bool to_left, int32_t &limit) {
+    static const uint32_t kLimitTimeoutMs = 15000;
+    static const TickType_t kPoll = pdMS_TO_TICKS(100);
+
+    if (to_left) {
+        left();
+    } else {
+        right();
+    }
+    vTaskDelay(pdMS_TO_TICKS(1000)); // Give it initial time to start moving
+
+    const TickType_t start = xTaskGetTickCount();
+    int32_t last_count = get_encoder_count() + 1000;
+    int unchanged_count = 0;
+
+    // Keep checking position until it stops changing
+    while (unchanged_count < 10) {
+        int32_t current_count = get_encoder_count();
+        if (std::abs(current_count - last_count) < 5) {
+            unchanged_count++;
+        } else {
+            unchanged_count = 0;
+        }
+        last_count = current_count;
+
+        if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(kLimitTimeoutMs)) {
+            stop();
+            ESP_LOGE(TAG, "Homing: %s limit not found within %lu ms",
+                     to_left ? "left" : "right", (unsigned long)kLimitTimeoutMs);
+            return false;
+        }
+        vTaskDelay(kPoll);
+    }
+    stop();
+    limit = get_encoder_count();
+    return true;
 }
 
 // Static task function for homing process
 void WheelController::homing_task_func(void* pvParameters) {
+    static const int32_t kMinTravelCounts = 200; // sanity check for a stalled motor / missing encoder
     WheelController* self = static_cast<WheelController*>(pvParameters);
-    
+
     ESP_LOGI(TAG, "Homing task started");
-    
+
     // Reset the limits
     self->left_most = 0;
     self->right_most = 0;
     self->center = 0;
-    self->range = 0;
-    
-    // Move left until it stops moving
+    self->half_span = 0;
+
+    bool ok = true;
+    int32_t left_limit = 0, right_limit = 0;
+
     ESP_LOGI(TAG, "Moving to left limit");
-    self->left();
-    vTaskDelay(pdMS_TO_TICKS(1000)); // Give it initial time to start moving
-    
-    int32_t last_count = -1000;
-    int unchanged_count = 0;
-    
-    // Keep checking position until it stops changing
-    while (unchanged_count < 10) {
-        int32_t current_count = self->get_encoder_count();
-        
-        if (std::abs(current_count - last_count) < 5) {
-            unchanged_count++;
-        } else {
-            unchanged_count = 0;
-        }
-        
-        last_count = current_count;
-        vTaskDelay(pdMS_TO_TICKS(100));
+    ok = self->find_limit(true, left_limit);
+    if (ok) {
+        ESP_LOGI(TAG, "Left limit found at position: %ld", (long)left_limit);
+        ESP_LOGI(TAG, "Moving to right limit");
+        ok = self->find_limit(false, right_limit);
     }
-    
-    // Store the left-most position
-    self->left_most = self->get_encoder_count();
-    ESP_LOGI(TAG, "Left limit found at position: %d", self->left_most);
-    
-    // Now move right until it stops moving
-    ESP_LOGI(TAG, "Moving to right limit");
-    self->right();
-    vTaskDelay(pdMS_TO_TICKS(1000)); // Give it initial time to start moving
-    
-    last_count = 1000;
-    unchanged_count = 0;
-    
-    // Keep checking position until it stops changing
-    while (unchanged_count < 10) {
-        int32_t current_count = self->get_encoder_count();
-        
-        if (std::abs(current_count - last_count) < 5) {
-            unchanged_count++;
-        } else {
-            unchanged_count = 0;
-        }
-        
-        last_count = current_count;
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    
-    // Store the right-most position
-    self->right_most = self->get_encoder_count();
-    ESP_LOGI(TAG, "Right limit found at position: %d", self->right_most);
-    
-    // Stop the motor
     self->stop();
-    
-    // Calculate center position and range
-    self->center = (self->left_most + self->right_most) / 2;
-    self->range = std::abs(self->right_most - self->left_most) / 2;
-    
-    ESP_LOGI(TAG, "Homing complete: left=%d, right=%d, center=%d, range=%d", 
-            self->left_most, self->right_most, self->center, self->range);
-    
-    // Move to the center position
-    self->move_to_center();
-    
-    // Restart the monitoring task if needed
-    self->start_monitoring();
-    self->initialized = true;
-    // Delete this task when complete
+
+    if (ok) {
+        ESP_LOGI(TAG, "Right limit found at position: %ld", (long)right_limit);
+        if (std::abs(right_limit - left_limit) < kMinTravelCounts) {
+            ESP_LOGE(TAG, "Homing failed: travel too small (%ld counts)", (long)(right_limit - left_limit));
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        self->left_most = left_limit;
+        self->right_most = right_limit;
+        self->center = (left_limit + right_limit) / 2;
+        self->half_span = (right_limit - left_limit) / 2;
+
+        ESP_LOGI(TAG, "Homing complete: left=%ld, right=%ld, center=%ld, half span=%ld",
+                 (long)self->left_most, (long)self->right_most, (long)self->center, (long)self->half_span);
+
+        // Move to the center position (a timeout is not fatal, the
+        // calibration is still valid)
+        self->move_to_center();
+
+        // Enable force feedback
+        self->homed.store(true);
+        self->start_monitoring();
+    } else {
+        ESP_LOGE(TAG, "Homing failed, force feedback stays disabled");
+    }
+
+    if (self->homing_done != nullptr) {
+        xSemaphoreGive(self->homing_done);
+    }
+    self->homing_task_handle = nullptr;
     vTaskDelete(NULL);
 }
 
@@ -479,9 +571,9 @@ void WheelController::start_monitoring() {
         ESP_LOGW(TAG, "Monitor task already running");
         return;
     }
-    
+
     ESP_LOGI(TAG, "Starting position monitor task");
-    xTaskCreate(monitor_task_func, "wheel_mon", 4096, this, 5, &monitor_task_handle);
+    xTaskCreate(monitor_task_func, "wheel_mon", 4096, this, 6, &monitor_task_handle);
 }
 
 // Stop the position monitoring task
@@ -489,42 +581,32 @@ void WheelController::stop_monitoring() {
     if (monitor_task_handle == nullptr) {
         return;
     }
-    
+
     ESP_LOGI(TAG, "Stopping position monitor task");
     vTaskDelete(monitor_task_handle);
     monitor_task_handle = nullptr;
+    stop();
 }
 
-// Static task function that calls the object's method
+// FFB loop: evaluate the effects and drive the motor every FFB_MAIN_LOOP_MS.
+// No logging in here.
 void WheelController::monitor_task_func(void* pvParameters) {
     WheelController* self = static_cast<WheelController*>(pvParameters);
-    
+    const TickType_t period = std::max<TickType_t>(1, pdMS_TO_TICKS(FFB_MAIN_LOOP_MS));
+    TickType_t last_wake = xTaskGetTickCount();
+
     ESP_LOGI(TAG, "Position monitor task started");
-    
-    // Position monitoring loop
+
     while (true) {
-        // Read current position
-        int16_t position = self->get_position();
-        
-        // Apply force if motor is enabled and we have a target position
-        float force = 0;
-        if (self->ffb_controller != nullptr) {
-            // Get position as normalized value (-1.0 to 1.0)
+        float force = 0.0f;
+        if (self->ffb_controller != nullptr && self->homed.load()) {
+            // Position over the full travel, -1.0 (left) .. 1.0 (right)
             float wheel_pos = self->get_position_zero_centered_normalized();
-            // Update FFB forces and get the resulting force
+            // Positive FFB force pushes towards the left (0) end of the axis
             force = self->ffb_controller->update(wheel_pos);
         }
         self->move(-force);
-        
-        // Log position occasionally (every ~1 second)
-        static int count = 0;
-        // if (++count >= 100) {
-        //     ESP_LOGI(TAG, "Current position: %d, Target: %d", 
-        //             position, self->target_position);
-        //     count = 0;
-        // }
-        
-        // Delay to prevent CPU hogging
-        vTaskDelay(pdMS_TO_TICKS(10));
+
+        vTaskDelayUntil(&last_wake, period);
     }
-} 
+}

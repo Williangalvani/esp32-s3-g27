@@ -1,349 +1,554 @@
 #include "ffbController.h"
 #include "esp_log.h"
-#include "esp_timer.h"
-#include <algorithm> // For min/max functions
-#include <cstring>   // For memset
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
 static const char *TAG = "ffb";
 
+namespace {
+
+// Force levels are 0..255 with no force at 127/128 (Table 22).
+constexpr float kLevelZero = 127.5f;
+constexpr float kLevelScale = 127.5f;
+
+// Axis position is handled in 8 bit units (0 = left, 255 = right), as the
+// protocol defines it (section 2.3.1). The auto-centering springs and the
+// default spring use a dead band of +-1 count around the axis centre
+// (section 3.2.4). The axis travel is known from homing, so the centre is
+// fixed at 127.5 instead of being learnt from Min/Max.
+constexpr float kAxisCenter = 127.5f;
+constexpr float kAutoCenterDeadBand = 1.0f;
+
+// Damper / friction velocity is measured in 8 bit axis units per main loop.
+// Real wheels measure position with much more resolution than 8 bits, so the
+// raw velocity is scaled up before applying the damper coefficient. With a
+// 900 degree range, 500 deg/s is ~0.28 units/loop -> 18 "level units" before
+// the K coefficient. Tunable.
+constexpr float kDamperVelocityScale = 64.0f;
+// Low pass filter on the velocity estimate (0..1, 1 = no filtering).
+constexpr float kVelocityFilterAlpha = 0.25f;
+// Friction: force builds up over kFrictionStaticVelocity (avoids chatter at
+// standstill) and decays slowly with speed (section 3.2.15: "the force effect
+// decreases as the velocity increases").
+constexpr float kFrictionStaticVelocity = 0.01f;
+constexpr float kFrictionDecayVelocity = 1.0f;
+
+// Soft end stop when the wheel goes past the range set with EXT_CMD 0x81 /
+// 0x02 / 0x03: force grows linearly with the overshoot (in normalized raw
+// position) and saturates at full force. 40 -> full force ~11 deg past the
+// end stop.
+constexpr float kEndStopGain = 40.0f;
+
+// Global torque limit applied to the summed force.
+constexpr float kMaxTotalForce = 1.0f;
+
+float clampf(float v, float lo, float hi) { return std::min(std::max(v, lo), hi); }
+
+float level_to_force(float level) {
+  return clampf((level - kLevelZero) / kLevelScale, -1.0f, 1.0f);
+}
+
+float clip_to_force(uint8_t clip) { return clip / 255.0f; }
+
+// Table 27 (the G27 is not one of the devices using the swapped Table 28).
+float classic_coefficient(uint8_t k) {
+  static const float table[8] = {0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f};
+  return table[k & 0x07];
+}
+
+// High resolution K (0..15) is "a linear slope with 0 the weakest and 15 the
+// strongest, device dependent" (Table 47). Map it linearly onto the range of
+// the classic table: 0 -> 0, 15 -> 4x offset.
+float hires_coefficient(uint8_t k) { return (k & 0x0F) * (4.0f / 15.0f); }
+
+// Spring around [d1, d2] (Tables 25-27). Offset is in 8 bit axis units; a
+// coefficient of 1 gives "force = offset" in level units. Positive result
+// pushes towards the 0 end, so a non-inverted spring is restoring.
+float spring_force(float position, float d1, float d2, float k1, float k2,
+                   bool s1, bool s2, float clip) {
+  float f = 0.0f;
+  if (position > d2) {
+    f = k2 * (position - d2);
+    if (s2) f = -f;
+  } else if (position < d1) {
+    f = k1 * (position - d1);
+    if (s1) f = -f;
+  }
+  return clampf(f / kLevelScale, -clip, clip);
+}
+
+// Damper (Tables 29/30): K1/S1 apply when moving left, K2/S2 when moving
+// right. S = 0 opposes the movement.
+float damper_force(float velocity, float k1, float k2, bool s1, bool s2, float clip) {
+  float v = velocity * kDamperVelocityScale;
+  float f;
+  if (v < 0.0f) {
+    f = k1 * v;
+    if (s1) f = -f;
+  } else {
+    f = k2 * v;
+    if (s2) f = -f;
+  }
+  return clampf(f / kLevelScale, -clip, clip);
+}
+
+// Friction (Table 51): K1/K2 are 0..255 force magnitudes, CLIP the max force.
+float friction_force(float velocity, uint8_t k1, uint8_t k2, bool s1, bool s2, float clip) {
+  float speed = std::fabs(velocity);
+  float build_up = std::min(1.0f, speed / kFrictionStaticVelocity);
+  float decay = 1.0f / (1.0f + speed / kFrictionDecayVelocity);
+  float f;
+  if (velocity < 0.0f) {
+    f = -(k1 / 255.0f) * build_up * decay;
+    if (s1) f = -f;
+  } else {
+    f = (k2 / 255.0f) * build_up * decay;
+    if (s2) f = -f;
+  }
+  return clampf(f, -clip, clip);
+}
+
+uint8_t step_interval(uint8_t t) { return t ? t : 1; }
+
+} // namespace
+
 FfbController::FfbController()
-  : force_current(0x80),
-    ffb_forces_enabled(0),
-    ffb_default_spring_on(false),
-    ffb_default_spring_k1(0),
-    ffb_default_spring_k2(0),
-    ffb_default_spring_clip(0),
-    wheel_range_normalized(1.0),
-    F0_loop_count(0),
-    F2_loop_count(0) {
-  // Initialize ffb_forces
-  for (int i = 0; i < 4; i++) {
-    memset(&ffb_forces[i], 0, sizeof(FfbRequest));
-  }
+  : lock(portMUX_INITIALIZER_UNLOCKED),
+    forces_enabled(0),
+    default_spring{false, 0, 0, 0},
+    wheel_range_normalized(1.0f),
+    watchdog_loops(0),
+    loops_since_report(0),
+    force_current(0.0f),
+    last_position(kAxisCenter),
+    velocity_filtered(0.0f),
+    have_last_position(false) {
+  memset(slots, 0, sizeof(slots));
+  memset(slot_states, 0, sizeof(slot_states));
+  memset(slot_generation, 0, sizeof(slot_generation));
 }
 
-void FfbController::set_default_spring(uint8_t k1, uint8_t k2, uint8_t clip) {
-  ffb_default_spring_k1 = k1;
-  ffb_default_spring_k2 = k2;
-  ffb_default_spring_clip = clip;
+void FfbController::store_slot(FfbSlot &slot, uint8_t force_type, const uint8_t *params) {
+  slot.type = force_type;
+  memcpy(slot.p, params, FFB_SLOT_PARAM_COUNT);
 }
 
-void FfbController::printForces() {
-    ESP_LOGI(TAG, "total forces: %d", force_current);
-  }
-  
-//   static int64_t last_print = 0;
-//   int64_t now = esp_timer_get_time() / 1000; // Convert to ms
-  
-//   if (now - last_print < 500) {
-//     return;
-//   }
-  
-//   last_print = now;
-//   ESP_LOGI(TAG, "------ forces -----");
-  
-//   for (int i = 0; i < 4; i++) {
-//     if (ffb_forces_en[i]) { 
-//       // Access the force data through the parameters array
-//       uint8_t force_type = ffb_forces[i].params[0]; // first param is force type
-//       const char* type_str = "Unknown";
-      
-//       switch ((EnumForceType)force_type) {
-//         case EnumForceType::CONSTANT: type_str = "Constant"; break;
-//         case EnumForceType::SPRING: type_str = "Spring"; break;
-//         case EnumForceType::DAMPER: type_str = "Damper"; break;
-//         case EnumForceType::AUTO_CNT_SPRING: type_str = "AutoCntSpring"; break;
-//         case EnumForceType::SAWTOOTH_UP: type_str = "SawtoothUp"; break;
-//         case EnumForceType::SAWTOOTH_DN: type_str = "SawtoothDn"; break;
-//         case EnumForceType::TRAPEZOID: type_str = "Trapezoid"; break;
-//         case EnumForceType::RECTANGLE: type_str = "Rectangle"; break;
-//         case EnumForceType::VARIABLE: type_str = "Variable"; break;
-//         case EnumForceType::RAMP: type_str = "Ramp"; break;
-//         case EnumForceType::SQUARE_WAVE: type_str = "SquareWave"; break;
-//         case EnumForceType::HI_RES_SPRING: type_str = "HiResSpring"; break;
-//         case EnumForceType::HI_RES_DAMPER: type_str = "HiResDamper"; break;
-//         case EnumForceType::HI_RES_AUTO_CNT_SPRING: type_str = "HiResAutoCntSpring"; break;
-//         case EnumForceType::FRICTION: type_str = "Friction"; break;
-//       }
-      
-//       ESP_LOGI(TAG, "F %d: %s %d %d %d %d", 
-//               i, type_str,
-//               ffb_forces[i].params[1],  // param0
-//               ffb_forces[i].params[2],  // param1
-//               ffb_forces[i].params[3],  // param2
-//               ffb_forces[i].params[4]); // param3
-//     }
-//   }
-// }
-
-void FfbController::apply_forces(uint8_t force_mask, EnumForceType force_type, uint8_t byte2, uint8_t byte3, uint8_t byte4, uint8_t byte5, uint8_t byte6) {
-  // ESP_LOGI(TAG, "force type: %d, force_mask %d", force_type, force_mask);
-  for (int i = 0; i < 4; i++) {
+void FfbController::download_force(uint8_t force_mask, uint8_t force_type, const uint8_t *params) {
+  portENTER_CRITICAL(&lock);
+  for (int i = 0; i < FFB_NUM_SLOTS; i++) {
     if (force_mask & (1 << i)) {
-      // ESP_LOGI(TAG, "force index: %d", i);
-      ffb_forces[i].forcetype  = (uint8_t)force_type;
-      ffb_forces[i].params[0] = force_mask;
-      ffb_forces[i].params[1] = (uint8_t)force_type;
-      ffb_forces[i].params[2] = byte2;
-      ffb_forces[i].params[3] = byte3;
-      ffb_forces[i].params[4] = byte4;
-      ffb_forces[i].params[5] = byte5;
-      ffb_forces[i].params[6] = byte6;
-      if (force_type == EnumForceType::VARIABLE) {
-          F0_loop_count = 0;
-          F2_loop_count = 0;
-      }
+      store_slot(slots[i], force_type, params);
+      slot_states[i] = FfbSlotState{};
+      slot_generation[i]++;
     }
   }
+  portEXIT_CRITICAL(&lock);
+}
+
+void FfbController::download_and_play_force(uint8_t force_mask, uint8_t force_type, const uint8_t *params) {
+  portENTER_CRITICAL(&lock);
+  for (int i = 0; i < FFB_NUM_SLOTS; i++) {
+    if (force_mask & (1 << i)) {
+      store_slot(slots[i], force_type, params);
+      slot_states[i] = FfbSlotState{};
+      slot_generation[i]++;
+    }
+  }
+  forces_enabled |= force_mask & 0x0F;
+  portEXIT_CRITICAL(&lock);
+}
+
+void FfbController::refresh_force(uint8_t force_mask, uint8_t force_type, const uint8_t *params) {
+  portENTER_CRITICAL(&lock);
+  for (int i = 0; i < FFB_NUM_SLOTS; i++) {
+    if (force_mask & (1 << i)) {
+      if (slots[i].type != force_type) {
+        // Undefined per spec (section 3.1.11); restart the effect cleanly.
+        slot_states[i] = FfbSlotState{};
+        slot_generation[i]++;
+      }
+      store_slot(slots[i], force_type, params);
+    }
+  }
+  portEXIT_CRITICAL(&lock);
 }
 
 void FfbController::play_force(uint8_t force_mask) {
-  ffb_forces_enabled |= force_mask;
+  portENTER_CRITICAL(&lock);
+  for (int i = 0; i < FFB_NUM_SLOTS; i++) {
+    uint8_t bit = 1 << i;
+    if ((force_mask & bit) && !(forces_enabled & bit)) {
+      // (Re)start time based effects from their initial level.
+      slot_states[i] = FfbSlotState{};
+      slot_generation[i]++;
+    }
+  }
+  forces_enabled |= force_mask & 0x0F;
+  portEXIT_CRITICAL(&lock);
 }
+
 void FfbController::stop_force(uint8_t force_mask) {
-  ffb_forces_enabled &= ~force_mask;
+  portENTER_CRITICAL(&lock);
+  forces_enabled &= ~force_mask;
+  portEXIT_CRITICAL(&lock);
 }
 
-
-float FfbController::calculate_damper_force(uint8_t k1, uint8_t k2, uint8_t s1, uint8_t s2, uint8_t position) {
-  static uint8_t last_position = 0;
-  int8_t delta = position - last_position;
-  last_position = position;
-
-  if (delta < 0) {
-     // k2, s2
-     if (s2) {
-      return -k2 * delta;
-     }
-     else {
-      return k2 * delta;
-     }
-  }
-  else {
-     // k1, s1
-     if (s1) {
-      return -k1 * delta;
-     }
-     else {
-      return k1 * delta;
-     }
-  }
+void FfbController::set_default_spring(uint8_t k1, uint8_t k2, uint8_t clip) {
+  portENTER_CRITICAL(&lock);
+  default_spring.k1 = k1 & 0x07;
+  default_spring.k2 = k2 & 0x07;
+  default_spring.clip = clip;
+  portEXIT_CRITICAL(&lock);
 }
 
-float FfbController::evaluate_force(uint8_t force_index, uint8_t position) {
-  EnumForceType force_type = (EnumForceType)ffb_forces[force_index].forcetype;
-  uint8_t param0 = ffb_forces[force_index].params[0];
-  uint8_t param1 = ffb_forces[force_index].params[1];
-  uint8_t param2 = ffb_forces[force_index].params[2];
-  uint8_t param3 = ffb_forces[force_index].params[3];
-  uint8_t param4 = ffb_forces[force_index].params[4];
-  uint8_t param5 = ffb_forces[force_index].params[5];
-  uint8_t param6 = ffb_forces[force_index].params[6];
-  switch (force_type) {
+void FfbController::set_default_spring_enabled(bool on) {
+  portENTER_CRITICAL(&lock);
+  default_spring.on = on;
+  portEXIT_CRITICAL(&lock);
+}
+
+void FfbController::set_watchdog(uint8_t loops) {
+  portENTER_CRITICAL(&lock);
+  watchdog_loops = loops;
+  loops_since_report = 0;
+  portEXIT_CRITICAL(&lock);
+}
+
+void FfbController::notify_output_report() {
+  portENTER_CRITICAL(&lock);
+  loops_since_report = 0;
+  portEXIT_CRITICAL(&lock);
+}
+
+void FfbController::reset() {
+  portENTER_CRITICAL(&lock);
+  forces_enabled = 0;
+  memset(slots, 0, sizeof(slots));
+  memset(slot_states, 0, sizeof(slot_states));
+  for (int i = 0; i < FFB_NUM_SLOTS; i++) {
+    slot_generation[i]++;
+  }
+  default_spring = DefaultSpring{false, 0, 0, 0};
+  watchdog_loops = 0;
+  loops_since_report = 0;
+  portEXIT_CRITICAL(&lock);
+}
+
+void FfbController::set_wheel_range_normalized(float range_normalized) {
+  portENTER_CRITICAL(&lock);
+  wheel_range_normalized = range_normalized;
+  portEXIT_CRITICAL(&lock);
+}
+
+void FfbController::print_forces() {
+  ESP_LOGI(TAG, "total force: %f", (double)force_current);
+}
+
+float FfbController::evaluate_slot(int index, const FfbSlot &slot, FfbSlotState &st,
+                                   float position, float velocity, bool &finished) {
+  const uint8_t *p = slot.p;
+  finished = false;
+
+  switch ((EnumForceType)slot.type) {
     case EnumForceType::CONSTANT:
-    {
-      // ESP_LOGI(TAG, "Force %d: Constant force %d %d %d %d %d %d", force_index, param0, param1, param2, param3, param4, param5);
-      float force = param2 - 127;
-      return force/127.0f;
-    }
+      // Table 24: byte 2 + i is the level of slot Fi.
+      return level_to_force(p[index]);
+
     case EnumForceType::SPRING:
-      ESP_LOGI(TAG, "Force %d: Spring force", force_index);
-      return 0;
+      // Table 25: D1, D2, K2<<4 | K1, S2<<4 | S1, CLIP
+      return spring_force(position, p[0], p[1],
+                          classic_coefficient(p[2] & 0x07), classic_coefficient((p[2] >> 4) & 0x07),
+                          p[3] & 0x01, (p[3] >> 4) & 0x01, clip_to_force(p[4]));
+
     case EnumForceType::DAMPER:
-      ESP_LOGI(TAG, "Force %d: Damper force", force_index);
-      return 0;
+      // Table 29: K1, S1, K2, S2 (no clip)
+      return damper_force(velocity, classic_coefficient(p[0] & 0x07), classic_coefficient(p[2] & 0x07),
+                          p[1] & 0x01, p[3] & 0x01, 1.0f);
+
     case EnumForceType::AUTO_CNT_SPRING:
-      ESP_LOGI(TAG, "Force %d: AutoCntSpring force", force_index);
-      return 0;
+      // Table 31: K1, K2, CLIP
+      return spring_force(position, kAxisCenter - kAutoCenterDeadBand, kAxisCenter + kAutoCenterDeadBand,
+                          classic_coefficient(p[0] & 0x07), classic_coefficient(p[1] & 0x07),
+                          false, false, clip_to_force(p[2]));
+
     case EnumForceType::SAWTOOTH_UP:
-      ESP_LOGI(TAG, "Force %d: SawtoothUp force", force_index);
-      return 0;
-    case EnumForceType::SAWTOOTH_DN:
-      ESP_LOGI(TAG, "Force %d: SawtoothDn force", force_index);
-      return 0;
-    case EnumForceType::TRAPEZOID:
-      ESP_LOGI(TAG, "Force %d: Trapezoid force", force_index);
-      return 0;
-    case EnumForceType::RECTANGLE:
-      ESP_LOGI(TAG, "Force %d: Rectangle force", force_index);
-      return 0;
-    case EnumForceType::VARIABLE:
-      {
-      uint8_t L1 = param2;        // Initial level for Force 0
-      uint8_t L2 = param3;        // Initial level for Force 2
-      uint8_t T1 = (param4 & 0xF0) >> 4;  // Force 0 Step duration (in main loops)
-      uint8_t S1 = param4 & 0x0F;         // Force 0 Step size
-      uint8_t T2 = (param5 & 0xF0) >> 4;  // Force 2 Step duration (in main loops)
-      uint8_t S2 = param5 & 0x0F;         // Force 2 Step size
-      uint8_t D1 = param6 & 0x01;         // Force 0 Direction (0=increasing, 1=decreasing)
-      uint8_t D2 = (param6 >> 4) & 0x01;  // Force 2 Direction (0=increasing, 1=decreasing)
-      
-      if (force_index == 0) {
-        // Apply F0
-        int direction = D1 ? 1 : -1;
-        int step_size = S1 * direction;
-        int step_duration = std::clamp(T1, (uint8_t)1, (uint8_t)255);
-        int current_level = L1;
-        int steps = 0;
-        // not actually variable for now
-        int new_level = L1;// + step_size * ((float)F0_loop_count / (float)step_duration);
-        new_level = std::clamp(new_level, 0, 255);
-        F0_loop_count++;
-        float force = new_level - 127;
-
-
-        return std::clamp(force/127.0f, -1.0f, 1.0f);
+    case EnumForceType::SAWTOOTH_DN: {
+      // Tables 32-35: L1 (max), L2 (min), L0 (initial), 0, T3<<4 | INC
+      const float l1 = p[0], l2 = p[1];
+      const uint8_t t3 = step_interval(p[4] >> 4), inc = p[4] & 0x0F;
+      if (!st.started) {
+        st.started = true;
+        st.level = p[2];
+        st.loops = 0;
       }
-      else if (force_index == 2) {
-        // Apply F2
-        int direction = D2 ? 1 : -1;
-        int step_size = S2 * direction;
-        int step_duration = std::clamp(T2, (uint8_t)1, (uint8_t)255);
-        int current_level = L2;
-        int steps = 0;
-        int new_level = L2;// + step_size * ((float)F2_loop_count / (float)step_duration);
-        new_level = std::clamp(new_level, 0, 255);
-        F2_loop_count++;
-        float force = new_level - 127;
-        return std::clamp(force/127.0f, -1.0f, 1.0f);
+      const float out = st.level;
+      if (++st.loops >= t3) {
+        st.loops = 0;
+        if ((EnumForceType)slot.type == EnumForceType::SAWTOOTH_UP) {
+          st.level += inc;
+          if (st.level > l1) st.level = l2;
+        } else {
+          st.level -= inc;
+          if (st.level < l2) st.level = l1;
+        }
       }
-      else {
-        return 0;
-      }
-      }
-    case EnumForceType::RAMP:
-      ESP_LOGI(TAG, "Force %d: Ramp force", force_index);
-      return 0;
-    case EnumForceType::SQUARE_WAVE:
-      ESP_LOGI(TAG, "Force %d: SquareWave force", force_index);
-      return 0;
-    case EnumForceType::HI_RES_SPRING:
-    {
-
-      uint8_t D1 = param2; // deadband lower
-      uint8_t D2 = param3; // deadband upper
-      uint8_t K1 = param4 & 0x0F; // spring coefficient low
-      uint8_t K2 = (param4 >> 4); // spring coefficient high
-      int8_t S1 = param5 & 0x01; // signal direction      // printf(">f%dD1: %d\n", force_index, D1);
-      // printf(">f%dD2: %d\n", force_index, D2);
-      // printf(">f%dK1: %d\n", force_index, K1);
-      // printf(">f%dK2: %d\n", force_index, K2);
-      // printf(">f%dS1: %d\n", force_index, S1);
-      // printf(">f%dS2: %d\n", force_index, S2);
-      // printf(">f%dforce: %f\n", force_index, force); low
-      int8_t S2 = (param5 >> 4) & 0x01; // signal direction high
-      uint8_t lower_difference = position - D1;
-      uint8_t upper_difference = D2 - position;
-      int8_t direction_1 = S1 ? 1 : -1;
-      int8_t direction_2 = S2 ? 1 : -1;
-
-      float force = 0;
-      bool lower = position < D1;
-      bool upper = position > D2;
-      if (lower) {
-        float spring_coef = float(K1)/100.0;
-        float offset = position - D1;
-        float spring_force = std::min(spring_coef * std::abs((float)(position - D1)), (float)ffb_default_spring_clip);
-        force = -spring_force;        
-      }
-      else if (upper) {
-        float spring_coef = float(K2)/100.0;
-        float offset = position - D2;
-        float spring_force = std::min(spring_coef * std::abs((float)(position - D2)), (float)ffb_default_spring_clip);
-        force = spring_force;        
-      }
-      //ESP_LOGI(TAG, "Force %d: HiResSpring force: D1: %d D2: %d K1: %d K2: %d S1: %d S2: %d force: %f, upper: %d, lower: %d", force_index, D1, D2, K1, K2, S1, S2, force, upper, lower);
-      // printf(">f%dD1: %d\n", force_index, D1);
-      // printf(">f%dD2: %d\n", force_index, D2);
-      // printf(">f%dK1: %d\n", force_index, K1);
-      // printf(">f%dK2: %d\n", force_index, K2);
-      // printf(">f%dS1: %d\n", force_index, S1);
-      // printf(">f%dS2: %d\n", force_index, S2);
-      // printf(">f%dforce: %f\n", force_index, force);
-      return force;
+      return level_to_force(out);
     }
-    case EnumForceType::HI_RES_DAMPER:
-    {
-      ESP_LOGI(TAG, "Force %d: HiResDamper force", force_index);
-      return 0;
+
+    case EnumForceType::TRAPEZOID: {
+      // Tables 36/37: L1 (max), L2 (min), T1 (hold L1), T2 (hold L2), T3<<4 | S
+      const float l1 = p[0], l2 = p[1];
+      const uint8_t t1 = p[2], t2 = p[3], t3 = step_interval(p[4] >> 4);
+      const float s = (p[4] & 0x0F) ? (p[4] & 0x0F) : 255.0f;
+      if (!st.started) {
+        st.started = true;
+        st.level = l1;
+        st.phase = 0;
+        st.loops = 0;
+      }
+      const float out = st.level;
+      st.loops++;
+      switch (st.phase) {
+        case 0: // hold L1
+          if (st.loops >= t1) { st.phase = 1; st.loops = 0; }
+          break;
+        case 1: // falling
+          if (st.loops >= t3) {
+            st.loops = 0;
+            st.level -= s;
+            if (st.level <= l2) { st.level = l2; st.phase = 2; }
+          }
+          break;
+        case 2: // hold L2
+          if (st.loops >= t2) { st.phase = 3; st.loops = 0; }
+          break;
+        default: // rising
+          if (st.loops >= t3) {
+            st.loops = 0;
+            st.level += s;
+            if (st.level >= l1) { st.level = l1; st.phase = 0; }
+          }
+          break;
+      }
+      return level_to_force(out);
     }
+
+    case EnumForceType::RECTANGLE: {
+      // Tables 38/39: L1, L2, T1 (duration L1), T2 (duration L2), P (phase)
+      const uint8_t t1 = step_interval(p[2]), t2 = step_interval(p[3]);
+      const uint16_t phase = p[4];
+      if (!st.started) {
+        st.started = true;
+        st.loops = 0;
+        // "If P*2 < T1 the force starts at L1, otherwise at L2. If
+        // P > T1 + T2 the phase is 0."
+        st.phase = (phase > (uint16_t)(p[2] + p[3]) || phase * 2 < p[2]) ? 0 : 1;
+      }
+      const float out = st.phase == 0 ? p[0] : p[1];
+      if (++st.loops >= (st.phase == 0 ? t1 : t2)) {
+        st.loops = 0;
+        st.phase ^= 1;
+      }
+      return level_to_force(out);
+    }
+
+    case EnumForceType::VARIABLE: {
+      // Tables 40/41: only F0 and F2. L1, L2, T1<<4|S1, T2<<4|S2, D2<<4|D1.
+      // D = 0 increasing, D = 1 decreasing; the level is clipped at 0/255.
+      if (index != 0 && index != 2) {
+        return 0.0f;
+      }
+      const bool f0 = index == 0;
+      const uint8_t initial = f0 ? p[0] : p[1];
+      const uint8_t ts = f0 ? p[2] : p[3];
+      const uint8_t t = step_interval(ts >> 4);
+      const uint8_t s = ts & 0x0F;
+      const bool decreasing = f0 ? (p[4] & 0x01) : ((p[4] >> 4) & 0x01);
+      if (!st.started) {
+        st.started = true;
+        st.level = initial;
+        st.loops = 0;
+      }
+      const float out = st.level;
+      if (++st.loops >= t) {
+        st.loops = 0;
+        st.level = clampf(st.level + (decreasing ? -(float)s : (float)s), 0.0f, 255.0f);
+      }
+      return level_to_force(out);
+    }
+
+    case EnumForceType::RAMP: {
+      // Tables 42/43: L1 (max), L2 (min), D, T<<4 | S. D = 0 ramps up from L2
+      // to L1, D = 1 the reverse. Stops playing once the target is reached.
+      const float l1 = p[0], l2 = p[1];
+      const bool reverse = p[2] & 0x01;
+      const uint8_t t = step_interval(p[3] >> 4);
+      const float s = p[3] & 0x0F;
+      const float start = reverse ? l1 : l2;
+      const float target = reverse ? l2 : l1;
+      if (!st.started) {
+        st.started = true;
+        st.level = start;
+        st.loops = 0;
+      }
+      const float out = st.level;
+      if (st.level == target) {
+        finished = true;
+      } else if (++st.loops >= t) {
+        st.loops = 0;
+        if (target > st.level) {
+          st.level = std::min(st.level + s, target);
+        } else {
+          st.level = std::max(st.level - s, target);
+        }
+      }
+      return level_to_force(out);
+    }
+
+    case EnumForceType::SQUARE_WAVE: {
+      // Tables 44/45: A, TLOW, THIGH (T = loops per state), N periods (0 = 256)
+      const float amplitude = p[0] / 255.0f;
+      uint16_t t = (uint16_t)(p[1] | (p[2] << 8));
+      if (t == 0) t = 1;
+      const uint32_t periods = p[3] ? p[3] : 256;
+      if (!st.started) {
+        st.started = true;
+        st.phase = 0;
+        st.loops = 0;
+        st.count = 0;
+      }
+      if (st.count >= periods) {
+        finished = true;
+        return 0.0f;
+      }
+      const float out = st.phase == 0 ? amplitude : -amplitude;
+      if (++st.loops >= t) {
+        st.loops = 0;
+        st.phase ^= 1;
+        if (st.phase == 0) st.count++;
+      }
+      return out;
+    }
+
+    case EnumForceType::HI_RES_SPRING: {
+      // Tables 46-48: D1, D2 (11 bit with the DFP low bits in byte 5),
+      // K2<<4 | K1, D2[2:0]<<5 | S2<<4 | D1[2:0]<<1 | S1, CLIP
+      const float d1 = ((p[0] << 3) | ((p[3] >> 1) & 0x07)) / 8.0f;
+      const float d2 = ((p[1] << 3) | ((p[3] >> 5) & 0x07)) / 8.0f;
+      return spring_force(position, d1, d2,
+                          hires_coefficient(p[2] & 0x0F), hires_coefficient(p[2] >> 4),
+                          p[3] & 0x01, (p[3] >> 4) & 0x01, clip_to_force(p[4]));
+    }
+
+    case EnumForceType::HI_RES_DAMPER: {
+      // Table 49: K1, S1, K2, S2, CLIP (CLIP only defined for the DFP; 0
+      // means "not used" -> no clipping).
+      const float clip = p[4] ? clip_to_force(p[4]) : 1.0f;
+      return damper_force(velocity, hires_coefficient(p[0]), hires_coefficient(p[2]),
+                          p[1] & 0x01, p[3] & 0x01, clip);
+    }
+
+    case EnumForceType::HI_RES_AUTO_CNT_SPRING:
+      // Table 50: K1, K2, CLIP
+      return spring_force(position, kAxisCenter - kAutoCenterDeadBand, kAxisCenter + kAutoCenterDeadBand,
+                          hires_coefficient(p[0]), hires_coefficient(p[1]),
+                          false, false, clip_to_force(p[2]));
+
+    case EnumForceType::FRICTION:
+      // Table 51: K1, K2, CLIP, S2<<4 | S1
+      return friction_force(velocity, p[0], p[1], p[3] & 0x01, (p[3] >> 4) & 0x01,
+                            clip_to_force(p[2]));
   }
-  return 0;
+  return 0.0f;
 }
 
-float FfbController::coeff_from_table(uint8_t offset) {
-  // K Value Spring Coefficient
-  // 0x00 1/4 of offset
-  // 0x01 1/2 of offset
-  // 0x02 3/4 of offsett
-  // 0x03 Force = offset
-  // 0x04 3/2 of offset
-  // 0x05 2 times offset
-  // 0x06 3 times offset
-  // 0x07 4 times offset
-
-  switch (offset) {
-    case 0: return 0.25;
-    case 1: return 0.5;
-    case 2: return 0.75;
-    case 3: return 1.0;
-    case 4: return 1.5;
-    case 5: return 2.0;
-    case 6: return 3.0;
-    case 7: return 4.0;
-    default: return 1.0;
+float FfbController::update(float raw_position) {
+  if (!std::isfinite(raw_position)) {
+    force_current = 0.0f;
+    return 0.0f;
   }
+
+  // Snapshot the shared state.
+  FfbSlot local_slots[FFB_NUM_SLOTS];
+  FfbSlotState local_states[FFB_NUM_SLOTS];
+  uint32_t local_generation[FFB_NUM_SLOTS];
+  uint8_t enabled;
+  DefaultSpring spring;
+  float range_normalized;
+
+  portENTER_CRITICAL(&lock);
+  if (watchdog_loops != 0 && ++loops_since_report > watchdog_loops) {
+    // Section 3.1.9: the device resets when the watchdog expires. Stop all
+    // effects (the motor-safe part of a reset).
+    forces_enabled = 0;
+    default_spring.on = false;
+    watchdog_loops = 0;
+  }
+  memcpy(local_slots, slots, sizeof(local_slots));
+  memcpy(local_states, slot_states, sizeof(local_states));
+  memcpy(local_generation, slot_generation, sizeof(local_generation));
+  enabled = forces_enabled;
+  spring = default_spring;
+  range_normalized = wheel_range_normalized;
+  portEXIT_CRITICAL(&lock);
+
+  range_normalized = clampf(range_normalized, 40.0f / 900.0f, 1.0f);
+
+  float force = 0.0f;
+
+  // Soft end stop at the configured wheel range.
+  float overshoot = std::fabs(raw_position) - range_normalized;
+  if (overshoot > 0.0f) {
+    float f = std::min(1.0f, overshoot * kEndStopGain);
+    // Positive force pushes towards the left end.
+    force += raw_position > 0.0f ? f : -f;
+  }
+
+  // Position of the reported axis in 8 bit units (0 = left, 255 = right).
+  float scaled = clampf(raw_position / range_normalized, -1.0f, 1.0f);
+  float position = (scaled + 1.0f) * 127.5f;
+
+  // Velocity in axis units per main loop (positive = moving right).
+  float velocity_raw = have_last_position ? position - last_position : 0.0f;
+  last_position = position;
+  have_last_position = true;
+  velocity_filtered += kVelocityFilterAlpha * (velocity_raw - velocity_filtered);
+
+  if (spring.on) {
+    force += spring_force(position, kAxisCenter - kAutoCenterDeadBand, kAxisCenter + kAutoCenterDeadBand,
+                          classic_coefficient(spring.k1), classic_coefficient(spring.k2),
+                          false, false, clip_to_force(spring.clip));
+  }
+
+  uint8_t finished_mask = 0;
+  for (int i = 0; i < FFB_NUM_SLOTS; i++) {
+    if (enabled & (1 << i)) {
+      bool finished = false;
+      force += evaluate_slot(i, local_slots[i], local_states[i], position, velocity_filtered, finished);
+      if (finished) {
+        finished_mask |= (1 << i);
+      }
+    }
+  }
+
+  // Write back the run-time state of effects that were not replaced by the
+  // host while we were computing.
+  portENTER_CRITICAL(&lock);
+  for (int i = 0; i < FFB_NUM_SLOTS; i++) {
+    if (slot_generation[i] == local_generation[i]) {
+      slot_states[i] = local_states[i];
+      if (finished_mask & (1 << i)) {
+        forces_enabled &= ~(1 << i);
+      }
+    }
+  }
+  portEXIT_CRITICAL(&lock);
+
+  if (!std::isfinite(force)) {
+    force = 0.0f;
+  }
+  force = clampf(force, -kMaxTotalForce, kMaxTotalForce);
+  force_current = force;
+  return force;
 }
-
-float FfbController::update(float axis_wheel_value) {
-  force_current = 0;
-  // STartign with the spring
-  // map position to 0-255 as in the logitech protocol
-
-  // enforce range limits
-  if (axis_wheel_value > wheel_range_normalized) {
-    force_current += 1.0;
-  }
-  if (axis_wheel_value < -wheel_range_normalized) {
-    force_current -= 1.0;
-  }
-
-  // Map from -1.0..1.0 to 0..255
-  uint16_t position = (uint16_t)((axis_wheel_value + 1.0) * 127.5);
-
-  if (ffb_default_spring_on) {
-    bool lower = position < dead_band_lower;
-    bool upper = position > dead_band_upper;
-    if (lower) {
-      float spring_coef = coeff_from_table(ffb_default_spring_k1);
-      float offset = position - dead_band_lower;
-      float spring_force = std::min(spring_coef * std::abs((float)(position - dead_band_lower)), (float)ffb_default_spring_clip);
-      force_current -= spring_force;
-    }
-    else if (upper) {
-      float spring_coef = coeff_from_table(ffb_default_spring_k2);
-      float offset = position - dead_band_upper;
-      float spring_force = std::min(spring_coef * std::abs((float)(position - dead_band_upper)), (float)ffb_default_spring_clip);
-      force_current += spring_force;
-    }
-  }
-    for (int i = 0; i < 4; i++) {
-    if (ffb_forces_enabled & (1 << i)) {
-
-      force_current += evaluate_force(i, position);
-    }
-  }
-  // static int print_counter = 0;
-  // if (print_counter % 100 == 0) {
-  //   ESP_LOGI(TAG, "force_current: %d", force_current);
-  // }
-  if (std::abs(force_current) > 0.05) {
-    printf(">force_current:%f\n", force_current);
-  }
-  return force_current;
-}
-
-float FfbController::get_force() {
-  printForces();
-  return force_current;
-} 

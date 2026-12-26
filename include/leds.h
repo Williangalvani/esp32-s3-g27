@@ -3,6 +3,7 @@
 #ifndef LEDS_H
 #define LEDS_H
 
+#include <atomic>
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -49,11 +50,12 @@ class LedController {
 private:
     static const char* TAG;
     bool initialized;
-    uint8_t led_state[2]; // Store state for 16 LEDs (2 bytes)
+    std::atomic<uint16_t> led_state; // Bit i = LED i (16 outputs on the 595 chain)
+    uint16_t shown_state;            // Last pattern shifted out (LED task only)
     TaskHandle_t led_task_handle;
     uint16_t pattern_counter;
     bool blink_mode;
-    led_mode_t current_mode;   // Current LED display mode
+    std::atomic<led_mode_t> current_mode;   // Current LED display mode
     
     static void led_task_func(void* pvParameters);
     void init_gpio();
@@ -80,6 +82,11 @@ public:
     void set_mode(led_mode_t mode);
     led_mode_t get_mode() const;
     void next_mode();  // Cycle to next mode
+
+    // RPM LEDs as set by the host (EXT_CMD 0x12, protocol.pdf 3.3.8): each of
+    // the 5 bits lights a pair of LEDs, mirrored from both ends (bit 0 = the
+    // outermost pair). Switches to LED_MODE_STATIC. Safe to call from any task.
+    void set_rpm_pattern(uint8_t pattern);
 };
 
 #endif // LEDS_H
