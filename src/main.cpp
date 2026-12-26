@@ -416,12 +416,12 @@ void g27_wheel_task(void *pvParameters)
                                | (third_red_button << 5) // Button 4 (shifter)
                                | (fourth_red_button << 6); // Button 1 (shifter)
         wheel_report.buttons_2 = 0
-                               | (gear1 << 0) // nothing
-                               | (gear2 << 1) // nothing
-                               | (gear3 << 2) // nothing
-                               | (gear4 << 3) // nothing
-                               | (gear5 << 4) // nothing
-                               | (gear6 << 5) // nothing
+                               | (gear1 << 0)
+                               | (gear2 << 1)
+                               | (gear3 << 2)
+                               | (gear4 << 3)
+                               | (gear5 << 4)
+                               | (gear6 << 5)
                                | (right_button_center << 6) // Button 20 (wheel)
                                | (right_button_bottom << 7); // Button 22 (wheel) 
          
