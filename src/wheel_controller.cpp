@@ -1,3 +1,4 @@
+#include "driver/gpio.h"
 #include "wheel_controller.h"
 #include "ffbController.h"
 #include <cmath>
@@ -98,6 +99,10 @@ void WheelController::setup_encoder() {
     ESP_ERROR_CHECK(pcnt_channel_set_edge_action(pcnt_chan_b, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE));
     ESP_ERROR_CHECK(pcnt_channel_set_level_action(pcnt_chan_b, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
     
+    // Enable internal 3.3 V pull-ups on encoder pins (needed for diode level-shifting)
+    ESP_ERROR_CHECK(gpio_set_pull_mode(static_cast<gpio_num_t>(ENC_A), GPIO_PULLUP_ONLY));
+    ESP_ERROR_CHECK(gpio_set_pull_mode(static_cast<gpio_num_t>(ENC_B), GPIO_PULLUP_ONLY));
+
     // Enable and start the PCNT unit
     ESP_ERROR_CHECK(pcnt_unit_enable(pcnt_unit));
     ESP_ERROR_CHECK(pcnt_unit_clear_count(pcnt_unit));
