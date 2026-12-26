@@ -107,39 +107,9 @@ void ButtonController::init_gpio() {
     };
     gpio_config(&q7_config);
     
-    // Test toggling CLK pin to verify it's working
-    if (use_as_clock) {
-        ESP_LOGI(TAG, "Testing CLK pin %d - pulsing", clk_pin);
-        for (int i = 0; i < 5; i++) {
-            gpio_set_level(clk_pin, 0);
-            esp_rom_delay_us(10000);  // 10ms delay
-            gpio_set_level(clk_pin, 1);
-            esp_rom_delay_us(10000);  // 10ms delay
-            gpio_set_level(clk_pin, 0);
-            esp_rom_delay_us(10000);  // 10ms delay
-        }
-    } else {
-        ESP_LOGI(TAG, "Testing CLK_INH pin %d - setting HIGH/LOW", clk_pin);
-        gpio_set_level(clk_pin, 1);  // Set CLK_INH HIGH (inhibit clock)
-        esp_rom_delay_us(50000);     // 50ms delay for clear observation
-        gpio_set_level(clk_pin, 0);  // Set CLK_INH LOW (enable clock)
-        esp_rom_delay_us(50000);     // 50ms delay
-    }
-    
     // Set initial pin states
     gpio_set_level(pl_pin, 1);     // Start with PL high (shift mode)
     gpio_set_level(clk_pin, 0);    // Start with clock low
-    
-    // Test toggling PL pin to verify it's working
-    for (int i = 0; i < 3; i++) {
-        ESP_LOGI(TAG, "Testing PL pin %d toggle: LOW", pl_pin);
-        gpio_set_level(pl_pin, 0);
-        esp_rom_delay_us(5000);  // 5ms delay
-        
-        ESP_LOGI(TAG, "Testing PL pin %d toggle: HIGH", pl_pin);
-        gpio_set_level(pl_pin, 1);
-        esp_rom_delay_us(5000);  // 5ms delay
-    }
     
     ESP_LOGI(TAG, "Button GPIO pins initialized for PL:%d, CLK:%d, Q7:%d", pl_pin, clk_pin, q7_pin);
 }
@@ -212,11 +182,7 @@ void ButtonController::read_buttons() {
     // Update the button state
     button_state = new_state;
     
-    // Periodically log the button state in hex format
-    static int log_counter = 0;
-    if (++log_counter % 100 == 0) {  // Reduced logging frequency
-        ESP_LOGI(TAG, "Button controller (PL:%d) state: 0x%04x", pl_pin, button_state);
-    }
+    ESP_LOGV(TAG, "Button controller (PL:%d) state: 0x%04x", pl_pin, button_state);
 }
 
 bool ButtonController::get_button(uint8_t button_num) {

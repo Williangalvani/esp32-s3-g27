@@ -12,6 +12,14 @@
 #define MAX_BUTTONS 16
 
 // Default pin definitions for backward compatibility
+//
+// WARNING (review finding H5, pins intentionally left unchanged): GPIO10 is
+// used both as the wheel 74HC165 CLK_INH output here AND as the shifter Y ADC
+// input (ADC1 channel 9, SHIFTER_Y_PIN in main.cpp). The ADC setup puts the
+// pad into analog mode after this pin was configured as an output, so either
+// CLK_INH floats or the "shifter Y" reading is really the CLK_INH net.
+// Check the schematic / PCB and move one of the two signals (or drop the
+// CLK_INH handling if CE is tied low on the board).
 #define DEFAULT_BUTTONS_PL_PIN ((gpio_num_t)8)
 #define DEFAULT_BUTTONS_CLK_INH_PIN ((gpio_num_t)10)
 #define DEFAULT_BUTTONS_Q7_PIN ((gpio_num_t)15)
