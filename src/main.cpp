@@ -469,12 +469,14 @@ void g27_wheel_task(void *pvParameters)
         // Update filter index for next sample
         pedal_sample_index = (pedal_sample_index + 1) % PEDAL_FILTER_SAMPLES;
 
-        // Map ADC values (0-4095) to pedal range (0-255). Polarity unchanged
-        // (review M9: real G27s may report released = 0xFF; verify with a
-        // capture before inverting).
-        float throttle_val = -0.1f + 1.2f * (throttle_adc * 255.0f / 4095.0f);
-        float brake_val = 1.2f * (brake_adc * 255.0f / 4095.0f);
-        float clutch_val = 1.2f * (clutch_adc * 255.0f / 4095.0f);
+        // Map calibrated 12-bit ADC ranges to 0..255 (255 = released, 0 = full press).
+        // Calibrated from measured travel: throttle reached 93% (adc~240), brake & clutch 84% (adc~546).
+        auto map_pedal = [](int adc, float adc_min, float adc_max) -> float {
+            return 255.0f * (static_cast<float>(adc) - adc_min) / (adc_max - adc_min);
+        };
+        float throttle_val = map_pedal(throttle_adc, 270.0f, 3412.0f);
+        float brake_val = map_pedal(brake_adc, 580.0f, 3412.0f);
+        float clutch_val = map_pedal(clutch_adc, 580.0f, 3412.0f);
 
         report.axis_throttle = to_axis_byte(throttle_val);
         report.axis_brake = to_axis_byte(brake_val);
@@ -582,7 +584,8 @@ void g27_wheel_task(void *pvParameters)
 
         // Middle row (gears 3-4)
         bool gear3 = !in_neutral && abs(shifter_y) <= Y_THRESHOLD && shifter_x > X_THRESHOLD;   // Middle-right
-        bool gear4 = !in_neutral && abs(shifter_y) <= Y_THRESHOLD && shifter_x < -X_THRESHOLD;  // Middle-left
+        const int GEAR4_X_THRESHOLD = 750; // Extra margin from neutral for 4th gear
+        bool gear4 = !in_neutral && abs(shifter_y) <= Y_THRESHOLD && shifter_x < -GEAR4_X_THRESHOLD;  // Middle-left
 
         // Bottom row (gears 5-6)
         bool gear5 = !in_neutral && shifter_y > Y_THRESHOLD && shifter_x > X_THRESHOLD;   // Bottom-right without push down
