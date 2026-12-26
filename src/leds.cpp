@@ -7,7 +7,7 @@
 const char* LedController::TAG = "LED_CTRL";
 
 // Task stack sizes and priorities
-#define LED_TASK_STACK_SIZE 2048
+#define LED_TASK_STACK_SIZE 4096
 #define LED_TASK_PRIORITY 5
 
 // Task periods
