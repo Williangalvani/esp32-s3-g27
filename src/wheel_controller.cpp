@@ -272,8 +272,9 @@ bool WheelController::move_to_center(uint32_t timeout_ms) {
         return false;
     }
 
-    static const float kP = 2.0f;           // power per unit of normalized error
-    static const float kMaxPower = 0.45f;   // limit the centring speed
+    static const float kP = 3.5f;           // power per unit of normalized error
+    static const float kMinPower = 0.25f;   // overcome gearbox stiction near centre
+    static const float kMaxPower = 0.75f;   // faster centring speed
     static const int kSettleSamples = 10;   // consecutive samples within tolerance
     static const TickType_t kPeriod = std::max<TickType_t>(1, pdMS_TO_TICKS(5));
 
@@ -294,7 +295,11 @@ bool WheelController::move_to_center(uint32_t timeout_ms) {
             }
         } else {
             settled = 0;
-            drive(std::clamp(-kP * error, -kMaxPower, kMaxPower));
+            float cmd = std::clamp(-kP * error, -kMaxPower, kMaxPower);
+            if (std::fabs(cmd) < kMinPower) {
+                cmd = (cmd >= 0.0f) ? kMinPower : -kMinPower;
+            }
+            drive(cmd);
         }
 
         if ((xTaskGetTickCount() - start) > timeout) {
