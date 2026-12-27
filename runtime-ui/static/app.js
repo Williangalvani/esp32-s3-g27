@@ -296,19 +296,50 @@
     $("#d-up").classList.toggle("on", hat.y < 0); $("#d-down").classList.toggle("on", hat.y > 0);
     $("#d-left").classList.toggle("on", hat.x < 0); $("#d-right").classList.toggle("on", hat.x > 0);
     $("#gear").textContent = L.gear || "—";
+    highlightGear(L.connected ? L.gear : null);
+  }
+
+  // H-pattern highlight follows the live evdev gear (works without UART debug logs).
+  const GEAR_ZONE = { "1": "1", "2": "2", "3": "3", "4": "4", "5": "5", "6": "6R", R: "6R" };
+  function highlightGear(gear) {
+    const zone = GEAR_ZONE[gear];
+    $$(".hpattern .zones rect[data-gear]").forEach((r) => r.classList.toggle("on", r.dataset.gear === zone));
+  }
+
+  // Map the UART shifter position into the 300x220 H-pattern viewBox.
+  // Current firmware logs raw 12-bit ADC (0..4095): columns = Y (left 0 -> right 4095),
+  // rows = X (odd gears 1/3/5 at high X = top). Older firmware logged signed -1000..1000
+  // (+X = top, -Y = left); detected by a negative value.
+  const HP_W = 300, HP_H = 220;
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  function shifterDotPos(sh) {
+    const x = Number(sh.x) || 0, y = Number(sh.y) || 0;
+    let nx, ny;
+    if (x < 0 || y < 0) {
+      nx = clamp01((y + 1000) / 2000);
+      ny = clamp01((1000 - x) / 2000);
+    } else {
+      nx = clamp01(y / 4095);
+      ny = 1 - clamp01(x / 4095);
+    }
+    return [nx * HP_W, ny * HP_H];
   }
 
   function renderShifter(T) {
     const sh = T && T.shifter, dot = $("#shifter-dot");
-    $$(".hpattern .zones rect").forEach((r) => r.classList.remove("on"));
-    if (!sh) { $("#shifter-xy").textContent = "X — Y — (sem UART)"; dot.classList.add("stale"); return; }
+    // Highlighting is owned by renderLive (L.gear); don't touch it here.
+    if (!sh) {
+      $("#shifter-xy").textContent = "X — Y — (sem UART)";
+      dot.setAttribute("cx", HP_W / 2); dot.setAttribute("cy", HP_H / 2);
+      dot.classList.add("stale");
+      return;
+    }
     const age = Date.now() / 1000 - sh.t;
-    dot.setAttribute("cx", sh.x); dot.setAttribute("cy", sh.y);
+    const [dx, dy] = shifterDotPos(sh);
+    dot.setAttribute("cx", dx.toFixed(1)); dot.setAttribute("cy", dy.toFixed(1));
     dot.classList.toggle("stale", age > 3);
-    $("#shifter-xy").textContent = `X ${sh.x} Y ${sh.y} · down ${sh.down} · fw: ${sh.gear} (UART, ${age.toFixed(1)}s)`;
-    $("#gear-src").textContent = `evdev · firmware diz ${sh.gear}`;
-    const idx = { "1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5, R: 5 }[sh.gear];
-    if (idx !== undefined) $$(".hpattern .zones rect")[idx].classList.add("on");
+    $("#shifter-xy").textContent = "X " + sh.x + " Y " + sh.y + " · down " + sh.down + " · fw: " + sh.gear + " (UART, " + age.toFixed(1) + "s)";
+    $("#gear-src").textContent = "evdev · firmware diz " + sh.gear;
   }
 
   function capBadges() {

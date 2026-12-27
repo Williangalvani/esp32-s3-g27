@@ -106,12 +106,13 @@ output { min-width: 52px; text-align: right; font-variant-numeric: tabular-nums;
 
 .shifter-box { text-align: center; }
 .gear { font-size: 42px; font-weight: 800; line-height: 1; color: var(--accent); }
-.hpattern { width: 130px; height: 130px; margin-top: 4px; }
-.hpattern .zones rect { fill: rgba(88,166,255,.07); stroke: var(--border); stroke-width: 12; }
-.hpattern .zones rect.on { fill: rgba(88,166,255,.35); }
-.hpattern .zones rect.nz { fill: rgba(139,148,158,.08); }
-.hpattern text { fill: var(--muted); font-size: 200px; text-anchor: middle; }
-.hpattern .axis { stroke: var(--border); stroke-width: 10; }
+.hpattern { width: 165px; height: 121px; margin-top: 4px; }
+.hpattern .gates line { stroke: var(--border); stroke-width: 7; stroke-linecap: round; opacity: .55; }
+.hpattern .zones rect { fill: rgba(88,166,255,.07); stroke: var(--border); stroke-width: 1.5; }
+.hpattern .zones rect.on { fill: rgba(88,166,255,.45); stroke: var(--accent); stroke-width: 2.5; }
+.hpattern .zones rect.nz { fill: rgba(139,148,158,.10); stroke-dasharray: 3 2; }
+.hpattern text { fill: var(--muted); font-size: 26px; font-weight: 700; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+.hpattern .zones rect.on + text { fill: var(--text); }
 #shifter-dot { fill: var(--warn); }
 #shifter-dot.stale { fill: var(--muted); }
 

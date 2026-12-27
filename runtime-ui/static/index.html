@@ -66,19 +66,25 @@
       <div class="shifter-box">
         <div class="gear" id="gear">—</div>
         <div class="muted small" id="gear-src">marcha</div>
-        <svg viewBox="-1100 -1100 2200 2200" class="hpattern" aria-label="Câmbio">
-          <g class="zones">
-            <rect x="400" y="-1000" width="600" height="600"/><text x="700" y="-640">1</text>
-            <rect x="-1000" y="-1000" width="600" height="600"/><text x="-700" y="-640">2</text>
-            <rect x="400" y="-400" width="600" height="800"/><text x="700" y="60">3</text>
-            <rect x="-1000" y="-400" width="600" height="800"/><text x="-700" y="60">4</text>
-            <rect x="400" y="400" width="600" height="600"/><text x="700" y="760">5</text>
-            <rect x="-1000" y="400" width="600" height="600"/><text x="-700" y="760">6/R</text>
-            <rect x="-200" y="-200" width="400" height="400" class="nz"/>
+        <svg viewBox="0 0 300 220" class="hpattern" aria-label="Câmbio">
+          <!-- Horizontal H-pattern: columns follow shifter_y (left..right), rows follow
+               shifter_x (odd gears 1/3/5 on top, even gears 2/4/6/R at the bottom). -->
+          <g class="gates">
+            <line x1="52" y1="82" x2="52" y2="138"/>
+            <line x1="150" y1="82" x2="150" y2="138"/>
+            <line x1="248" y1="82" x2="248" y2="138"/>
+            <line x1="52" y1="110" x2="248" y2="110"/>
           </g>
-          <line x1="-1050" y1="0" x2="1050" y2="0" class="axis"/>
-          <line x1="0" y1="-1050" x2="0" y2="1050" class="axis"/>
-          <circle id="shifter-dot" r="70" cx="0" cy="0"/>
+          <g class="zones">
+            <rect data-gear="1" x="14" y="12" width="76" height="70" rx="6"/><text x="52" y="47">1</text>
+            <rect data-gear="3" x="112" y="12" width="76" height="70" rx="6"/><text x="150" y="47">3</text>
+            <rect data-gear="5" x="210" y="12" width="76" height="70" rx="6"/><text x="248" y="47">5</text>
+            <rect data-gear="2" x="14" y="138" width="76" height="70" rx="6"/><text x="52" y="173">2</text>
+            <rect data-gear="4" x="112" y="138" width="76" height="70" rx="6"/><text x="150" y="173">4</text>
+            <rect data-gear="6R" x="210" y="138" width="76" height="70" rx="6"/><text x="248" y="173">6/R</text>
+            <rect x="128" y="98" width="44" height="24" rx="4" class="nz"/>
+          </g>
+          <circle id="shifter-dot" r="7" cx="150" cy="110"/>
         </svg>
         <div class="muted small" id="shifter-xy">X — Y — (UART ~1 Hz)</div>
       </div>

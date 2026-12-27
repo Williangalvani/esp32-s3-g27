@@ -98,9 +98,10 @@ clutch=`ABS_Y`, all inverted (a released pedal reads 255); steering is `ABS_X`, 
 change any role to `ABS_X/Y/Z/RX/RY/RZ` in the UI or with `POST /api/config/mapping`.
 
 Buttons follow the firmware report order: B1..B16 → evdev codes `0x120..0x12f` and B17..B23 →
-`0x2c0..0x2c6`. Gears 1–6 are B13–B18, the right/left paddles are B5/B6, and B23 is "lever pressed
-down" (reverse). The gear shown is the pressed gear button, or `N`. If the UART shifter telemetry
-reported `R` within the last 3 s while no gear button is pressed, `R` is shown.
+`0x2c0..0x2c6`. Gears 1–6 are B13–B18, the right/left paddles are B5/B6, and B23 (`0x2c6`,
+Byte 10 bit 0) is reverse (`R`). The gear shown is the pressed gear button (`1`–`6`, `R`), or `N`.
+As a fallback, if the UART shifter telemetry reported `R` within the last 3 s while no gear button
+is pressed, `R` is shown.
 
 ## Architecture
 

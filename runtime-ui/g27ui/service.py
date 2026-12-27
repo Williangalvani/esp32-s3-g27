@@ -43,9 +43,10 @@ BUTTONS = [
     (0x2C3, "B20", "Volante dir. baixo"),
     (0x2C4, "B21", "Volante esq. centro"),
     (0x2C5, "B22", "Volante esq. baixo"),
-    (0x2C6, "B23", "Alavanca pressionada (ré)"),
+    (0x2C6, "B23", "Marcha R (ré)"),
 ]
-GEAR_KEYS = {0x12C: "1", 0x12D: "2", 0x12E: "3", 0x12F: "4", 0x2C0: "5", 0x2C1: "6"}
+# 0x2C6 (B23, Byte 10 bit 0) is Reverse: the firmware sets it in the 6/R slot when the lever is pushed down.
+GEAR_KEYS = {0x12C: "1", 0x12D: "2", 0x12E: "3", 0x12F: "4", 0x2C0: "5", 0x2C1: "6", 0x2C6: "R"}
 SHIFTER_DOWN_KEY = 0x2C6
 
 DEFAULT_CONFIG = {
