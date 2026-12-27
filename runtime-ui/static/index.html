@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G27 Runtime — ESP32-S3</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='%2358a6ff' stroke-width='2'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" class="logo" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M3.5 12h6M14.5 12h6M12 14.5V21"/></svg>
+    <div>
+      <h1>G27 Runtime</h1>
+      <span class="sub">ESP32-S3 · visualização e configuração</span>
+    </div>
+  </div>
+  <div class="pills" id="pills">
+    <span class="pill" id="pill-ws">WS</span>
+    <span class="pill" id="pill-g27">G27</span>
+    <span class="pill" id="pill-evdev">evdev</span>
+    <span class="pill" id="pill-hidraw">hidraw</span>
+    <span class="pill" id="pill-uart">UART</span>
+    <span class="pill" id="pill-reset" hidden>RESET DETECTADO</span>
+  </div>
+  <button class="reset-btn" id="reset-esp" title="Reset de hardware do ESP32-S3 via RTS da ponte UART (CH343). Roda o homing de novo: o volante VAI SE MOVER.">⟲ Reset ESP32</button>
+  <button class="stop-btn" id="stop-top" title="Para todas as forças (tecla Esc)">■ PARAR FORÇAS <kbd>Esc</kbd></button>
+</header>
+
+<main class="grid">
+  <!-- =================================================== LIVE -->
+  <section class="panel" id="panel-live">
+    <h2>Volante &amp; Pedais <small>ao vivo</small></h2>
+    <div class="live-top">
+      <div class="paddle" id="paddle-left">◀ Paddle E</div>
+      <div class="wheel-wrap">
+        <svg viewBox="-110 -110 220 220" class="wheel" aria-label="Volante">
+          <circle r="104" class="range-ring"/>
+          <g id="wheel-rot">
+            <circle r="92" class="rim"/>
+            <circle r="80" class="rim-inner"/>
+            <path d="M-80 4 L-28 12 L-22 0 L22 0 L28 12 L80 4" class="spoke"/>
+            <path d="M-12 22 L-8 78 L8 78 L12 22 Z" class="spoke"/>
+            <circle r="26" class="hub"/>
+            <rect x="-4" y="-96" width="8" height="18" rx="2" class="marker"/>
+            <text y="6" class="hub-text">G27</text>
+          </g>
+        </svg>
+        <div class="wheel-readout">
+          <div class="angle" id="angle">—</div>
+          <div class="muted" id="steer-raw">raw —</div>
+        </div>
+      </div>
+      <div class="paddle" id="paddle-right">Paddle D ▶</div>
+    </div>
+    <div class="steer-bar"><div class="steer-center"></div><div class="steer-fill" id="steer-fill"></div></div>
+    <div class="muted small center" id="range-label">range —</div>
+
+    <div class="live-row">
+      <div class="pedals">
+        <div class="pedal" data-role="clutch"><div class="bar"><div class="fill clutch"></div></div><div class="pv">—</div><div class="pl">Embreagem</div><div class="pr muted">—</div></div>
+        <div class="pedal" data-role="brake"><div class="bar"><div class="fill brake"></div></div><div class="pv">—</div><div class="pl">Freio</div><div class="pr muted">—</div></div>
+        <div class="pedal" data-role="throttle"><div class="bar"><div class="fill throttle"></div></div><div class="pv">—</div><div class="pl">Acelerador</div><div class="pr muted">—</div></div>
+      </div>
+      <div class="shifter-box">
+        <div class="gear" id="gear">—</div>
+        <div class="muted small" id="gear-src">marcha</div>
+        <svg viewBox="-1100 -1100 2200 2200" class="hpattern" aria-label="Câmbio">
+          <g class="zones">
+            <rect x="400" y="-1000" width="600" height="600"/><text x="700" y="-640">1</text>
+            <rect x="-1000" y="-1000" width="600" height="600"/><text x="-700" y="-640">2</text>
+            <rect x="400" y="-400" width="600" height="800"/><text x="700" y="60">3</text>
+            <rect x="-1000" y="-400" width="600" height="800"/><text x="-700" y="60">4</text>
+            <rect x="400" y="400" width="600" height="600"/><text x="700" y="760">5</text>
+            <rect x="-1000" y="400" width="600" height="600"/><text x="-700" y="760">6/R</text>
+            <rect x="-200" y="-200" width="400" height="400" class="nz"/>
+          </g>
+          <line x1="-1050" y1="0" x2="1050" y2="0" class="axis"/>
+          <line x1="0" y1="-1050" x2="0" y2="1050" class="axis"/>
+          <circle id="shifter-dot" r="70" cx="0" cy="0"/>
+        </svg>
+        <div class="muted small" id="shifter-xy">X — Y — (UART ~1 Hz)</div>
+      </div>
+      <div class="dpad-box">
+        <div class="dpad">
+          <div class="d up" id="d-up">▲</div><div class="d left" id="d-left">◀</div>
+          <div class="d mid"></div><div class="d right" id="d-right">▶</div><div class="d down" id="d-down">▼</div>
+        </div>
+        <div class="muted small center">D-pad</div>
+      </div>
+    </div>
+    <h3>Botões</h3>
+    <div class="buttons" id="buttons"></div>
+  </section>
+
+  <!-- =================================================== CONFIG -->
+  <section class="panel" id="panel-config">
+    <h2>Configuração em tempo real</h2>
+
+    <div class="group" data-cap="range">
+      <div class="group-head"><h3>Rotação (range)</h3><span class="capbadge"></span></div>
+      <div class="row">
+        <input type="range" id="range-slider" min="40" max="900" step="10" value="900">
+        <output id="range-out">900°</output>
+        <button id="range-apply">Aplicar</button>
+      </div>
+      <div class="row presets" id="range-presets"></div>
+      <div class="muted small">Atual (sysfs): <b id="range-cur">—</b> · firmware (UART): <b id="range-fw">—</b></div>
+      <div class="warn small">⚠ O firmware aplica força de batente quando o volante está além do novo range.</div>
+    </div>
+
+    <div class="group" data-cap="leds">
+      <div class="group-head"><h3>LEDs de RPM</h3><span class="capbadge"></span></div>
+      <div class="leds" id="leds">
+        <button class="led g" data-i="0"></button><button class="led g" data-i="1"></button>
+        <button class="led y" data-i="2"></button><button class="led y" data-i="3"></button>
+        <button class="led r" data-i="4"></button>
+      </div>
+      <div class="row"><button id="led-sweep">Teste (varredura)</button><button id="led-off">Apagar</button><span class="muted small" id="led-mask">máscara —</span></div>
+    </div>
+
+    <div class="group" data-cap="autocenter">
+      <div class="group-head"><h3>Autocenter</h3><span class="capbadge"></span></div>
+      <div class="row">
+        <input type="range" id="ac-slider" min="0" max="100" step="1" value="0">
+        <output id="ac-out">0%</output>
+        <button id="ac-apply">Aplicar</button>
+      </div>
+      <div class="muted small">Último valor enviado: <b id="ac-cur">desconhecido</b> (não há leitura de volta no kernel)</div>
+    </div>
+
+    <div class="group" data-cap="gain">
+      <div class="group-head"><h3>Ganho global (FF_GAIN)</h3><span class="capbadge"></span></div>
+      <div class="row">
+        <input type="range" id="gain-slider" min="0" max="100" step="1" value="100">
+        <output id="gain-out">100%</output>
+        <button id="gain-apply">Aplicar</button>
+      </div>
+      <div class="muted small">Último valor enviado: <b id="gain-cur">desconhecido</b></div>
+    </div>
+
+    <div class="group" data-cap="combine_pedals">
+      <div class="group-head"><h3>Combinar pedais</h3><span class="capbadge"></span></div>
+      <label class="switch"><input type="checkbox" id="combine"><span></span> acelerador + freio em um eixo</label>
+      <div class="muted small">Atual (sysfs): <b id="combine-cur">—</b></div>
+    </div>
+
+    <div class="group">
+      <div class="group-head"><h3>Mapeamento de eixos</h3></div>
+      <div class="mapping" id="mapping"></div>
+      <div class="muted small">Padrão do descritor HID do firmware: acelerador=Z, freio=Rz, embreagem=Y (soltos = 255 → invertidos).</div>
+    </div>
+  </section>
+
+  <!-- =================================================== FFB -->
+  <section class="panel" id="panel-ffb">
+    <h2>Force Feedback <small>teste</small></h2>
+    <button class="stop-btn big" id="stop-big">■ PARAR TODAS AS FORÇAS <kbd>Esc</kbd></button>
+    <div class="muted small center" id="ffb-limits">—</div>
+
+    <div class="group" data-cap="constant">
+      <div class="group-head"><h3>Força constante</h3><span class="capbadge"></span></div>
+      <div class="row">
+        <span class="muted">◀ esq</span>
+        <input type="range" id="const-slider" min="-100" max="100" step="1" value="0">
+        <span class="muted">dir ▶</span>
+        <output id="const-out">0%</output>
+      </div>
+      <div class="row">
+        <label>Duração <select id="const-dur"><option>1</option><option>2</option><option selected>3</option></select> s</label>
+        <label class="switch small"><input type="checkbox" id="const-live"><span></span> enviar ao mover</label>
+        <button id="const-apply" class="primary">Aplicar</button>
+        <button id="const-zero">Zerar</button>
+      </div>
+    </div>
+
+    <div class="effects" id="effects"></div>
+
+    <div class="group" data-cap="raw">
+      <div class="group-head"><h3>Comando cru (7 bytes, hidraw)</h3><span class="capbadge"></span></div>
+      <div class="row">
+        <input type="text" id="raw-hex" class="mono" value="f3 00 00 00 00 00 00" spellcheck="false" aria-label="bytes hex">
+        <select id="raw-preset" aria-label="presets"></select>
+      </div>
+      <div class="row">
+        <label class="switch small"><input type="checkbox" id="raw-unsafe"><span></span> permitir comandos bloqueados (watchdog/identidade)</label>
+        <button id="raw-send">Enviar</button>
+      </div>
+      <pre class="mono small" id="raw-result"></pre>
+    </div>
+
+    <h3>Forças ativas</h3>
+    <div id="active-forces" class="muted small">nenhuma</div>
+    <h3>Comandos FFB vistos pelo firmware (UART)</h3>
+    <div id="fw-ffb" class="mono small muted">—</div>
+  </section>
+
+  <!-- =================================================== DEVICES / UART -->
+  <section class="panel wide" id="panel-dev">
+    <h2>Dispositivo &amp; UART</h2>
+    <div class="dev-grid">
+      <div>
+        <h3>Caminhos e permissões</h3>
+        <table class="perm" id="perm-table"><tbody></tbody></table>
+        <div class="muted small" id="usb-info">—</div>
+      </div>
+      <div>
+        <h3>Telemetria do firmware</h3>
+        <dl class="kv" id="telemetry"></dl>
+      </div>
+    </div>
+    <details id="udev-box">
+      <summary>Regras udev sugeridas (não aplicadas automaticamente)</summary>
+      <div class="row"><button id="udev-copy">Copiar</button><span class="muted small">salvar em /etc/udev/rules.d/99-g27-esp32.rules</span></div>
+      <pre class="mono small" id="udev-rules"></pre>
+    </details>
+    <div class="log-head">
+      <h3>Log UART</h3>
+      <input type="search" id="log-filter" placeholder="filtrar…" aria-label="filtro">
+      <label class="switch small"><input type="checkbox" id="log-hide-periodic"><span></span> ocultar Shifter/BTN</label>
+      <label class="switch small"><input type="checkbox" id="log-pause"><span></span> pausar</label>
+      <button id="log-clear">Limpar</button>
+      <span class="muted small" id="log-count"></span>
+    </div>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+<div id="toast" role="status"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
