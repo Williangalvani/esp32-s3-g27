@@ -90,10 +90,10 @@ ACTION=="add", SUBSYSTEM=="leds", KERNEL=="0003:046D:C29B.*::RPM*", RUN+="/bin/c
 
 Notes:
 
-* The file's own header comment and the companion UI's README call it **`99-g27-esp32.rules`**, but the
-  installed file is named **`70-`**. Its rules are the same as the UI's suggested rule; it only
-  adds explanatory comments. Keep the `70-` prefix: `TAG+="uaccess"` only takes effect if the
-  rule runs **before** systemd's `73-seat-late.rules`, which turns the tag into a user ACL. With a
+* The file's own header comment, the dashboard's suggested rule (`runtime-ui/g27ui/udev.py`) and its UI
+  hint call it **`99-g27-esp32.rules`**, but the installed file is named **`70-`**. Its content is exactly
+  the dashboard's `GET /api/udev` output, header comment included. Keep the `70-` prefix:
+  `TAG+="uaccess"` only takes effect if the rule runs **before** systemd's `73-seat-late.rules`, which turns the tag into a user ACL. With a
   `99-` prefix the hidraw ACL would not be applied (`MODE`/`GROUP` would still apply).
 * What each line does:
   1. `/dev/hidraw*` for `046d:c29b`: mode 0660, group `input`, plus an ACL for the logged-in user.
@@ -115,33 +115,37 @@ sudo udevadm trigger --action=bind --subsystem-match=hid
 sudo udevadm trigger --action=add  --subsystem-match=leds
 ```
 
-### Companion dashboard: g27-runtime-ui
+### Companion dashboard: runtime-ui
 
-A separate local repo, `g27-runtime-ui` (`/home/will/git/g27-runtime-ui` on the development machine),
-provides a web dashboard for this firmware at **<http://localhost:8727>**:
+The [`runtime-ui/`](../runtime-ui/) folder of this repo holds a local web dashboard for this firmware,
+served at **<http://localhost:8727>**. It needs Linux, Python 3 and `aiohttp`:
 
 ```sh
-cd /home/will/git/g27-runtime-ui
-./run.sh                    # http://127.0.0.1:8727
-./run.sh --no-uart          # do not open the UART
+cd runtime-ui
+./run.sh                        # http://127.0.0.1:8727
+./run.sh --no-uart              # do not open the UART
 G27_MAX_FORCE_PCT=40 ./run.sh   # force safety limit (default 60 %)
+python3 -m unittest             # unit tests (fake /sys and /dev, no hardware access)
 ```
 
 * **Live telemetry**: wheel angle, pedals, gear and the raw shifter X/Y over the firmware's detection
-  zones, D-pad and buttons. It also tails the UART log and detects resets.
+  zones, D-pad and buttons. Inputs come from evdev, settings from the `hid-lg4ff` sysfs attributes,
+  and the dashboard tails the UART log (read-only) for firmware telemetry and reset detection.
 * **Configuration**: range (200/360/540/720/900 presets), RPM LEDs, autocenter, gain, combine pedals,
   axis mapping.
 * **FFB tests**: a STOP ALL button (and the Esc key), constant force, and spring/damper/friction/"sine"
-  tests at low default strengths, plus raw 7-byte packets. Dangerous commands (watchdog, raw mode,
-  identity switch/detach) are blocked unless explicitly allowed.
-* **"⟲ Reset ESP32" button**: a hardware reset through the UART bridge, using the same sequence as
-  esptool's hard reset: DTR=0 with RTS=1 for 150 ms, then DTR=0/RTS=0. DTR stays deasserted, so GPIO0
-  is never pulled low and the chip boots normally rather than into ROM download mode. The reset runs
-  **homing**, so the wheel moves. Nothing else in the UI touches DTR/RTS. The UART is opened read-only
-  without `HUPCL`.
+  tests at low default strengths, plus raw 7-byte packets. Every force is clamped (60 % by default) and
+  auto-stops after 3–5 s. Dangerous commands (watchdog, raw mode, identity switch/detach) are blocked
+  unless explicitly allowed.
+* **"⟲ Reset ESP32" button**: asks for confirmation, then does a hardware reset through the UART bridge,
+  using the same sequence as esptool's hard reset: DTR=0 with RTS=1 for 150 ms, then DTR=0/RTS=0. DTR
+  stays deasserted, so GPIO0 is never pulled low and the chip boots normally rather than into ROM
+  download mode. The reset runs **homing**, so the wheel moves. Nothing else in the UI touches
+  DTR/RTS. The UART is opened read-only without `HUPCL`.
 
-The UI never auto-selects the ESP32-S3 USB-JTAG port (`303a:1001`). Its own README documents it in
-full, including the REST/WebSocket API.
+The UI never auto-selects the ESP32-S3 USB-JTAG port (`303a:1001`) and refuses to reset through it.
+[runtime-ui/README.md](../runtime-ui/README.md) documents it in full, including the REST/WebSocket
+API, the reset safety guards and the tests.
 
 ## Windows
 

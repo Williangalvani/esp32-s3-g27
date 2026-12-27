@@ -78,8 +78,9 @@ can boot into ROM download mode and show up as `303a:1001` (see
   [docs/usage.md](docs/usage.md#linux).
 * **Windows:** set **Degrees of Rotation = 900** in Logitech Profiler. It may set 200°, which makes
   the steering extremely sensitive.
-* **Dashboard:** the companion `g27-runtime-ui` project serves live telemetry, FFB tests and a safe
-  "Reset ESP32" button at <http://localhost:8727>, see [docs/usage.md](docs/usage.md#companion-dashboard-g27-runtime-ui).
+* **Dashboard:** `cd runtime-ui && ./run.sh` serves live telemetry, configuration, FFB tests and a
+  guarded "Reset ESP32" button at <http://localhost:8727>, see [runtime-ui/README.md](runtime-ui/README.md)
+  and [docs/usage.md](docs/usage.md#companion-dashboard-runtime-ui).
 
 ## Documentation
 
@@ -89,6 +90,7 @@ can boot into ROM download mode and show up as `303a:1001` (see
 | [docs/hardware.md](docs/hardware.md) | GPIO map, encoder diode level-shifter, motor H-bridge, rim shift registers, pedals + calibration, shifter gear zones, GPIO10 conflict |
 | [docs/ffb-protocol.md](docs/ffb-protocol.md) | Supported FFB commands and force types, extended commands, wheel range, RPM LEDs, mode switching, safety, homing |
 | [docs/usage.md](docs/usage.md) | Build/flash, Linux (`hid-lg4ff`, udev rule), companion UI, Windows, VM passthrough scripts |
+| [runtime-ui/README.md](runtime-ui/README.md) | Web dashboard: requirements, `run.sh` options, telemetry sources, FFB safety, Reset ESP32, udev, REST/WebSocket API, tests |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | `303a:1001` / ROM download mode, 200° range, pedal noise, homing failures, gears, permissions |
 
 ## Repository layout
@@ -99,6 +101,7 @@ include/        headers (pin definitions live here and in src/main.cpp)
 images/         protocol.pdf (Logitech FFB protocol V1.5), 74HC165/74HC595 datasheets,
                 rim-board photos, pedal DB9 wiring, annotated GIMP files
 utils/          scripts to pass the wheel through to a libvirt "win10" VM
+runtime-ui/     companion web dashboard (Python 3 + aiohttp backend, static JS frontend, unit tests)
 docs/           this documentation
 ```
 
