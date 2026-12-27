@@ -545,57 +545,32 @@ void g27_wheel_task(void *pvParameters)
         }
 
 
-        int neutral_x = 2700;
-        int neutral_y = 2700;
+        // Calibrated H-pattern shifter zones in raw 12-bit ADC counts (from 60 s capture).
+        // Unmapped gaps between rows and columns stay neutral to prevent false shifts.
+        const int SHIFTER_ODD_X_MIN = 3600;       // 1st, 3rd, 5th (8-bit >= 225)
+        const int SHIFTER_EVEN_X_MAX = 1360;      // 2nd, 4th, 6th, R (8-bit <= 85)
+        const int SHIFTER_COL_LEFT_Y_MAX = 1760;  // 1st, 2nd (8-bit <= 110)
+        const int SHIFTER_COL_MID_Y_MIN = 2080;   // 3rd, 4th (8-bit 130..190)
+        const int SHIFTER_COL_MID_Y_MAX = 3040;
+        const int SHIFTER_COL_RIGHT_Y_MIN = 3360; // 5th, 6th, R (8-bit >= 210)
 
-        int shifter_x = shifter_x_adc - neutral_x;
-        int shifter_y = shifter_y_adc - neutral_y;
+        bool in_odd_row = shifter_x_adc >= SHIFTER_ODD_X_MIN;
+        bool in_even_row = shifter_x_adc <= SHIFTER_EVEN_X_MAX;
+        bool in_left_col = shifter_y_adc <= SHIFTER_COL_LEFT_Y_MAX;
+        bool in_mid_col = shifter_y_adc >= SHIFTER_COL_MID_Y_MIN && shifter_y_adc <= SHIFTER_COL_MID_Y_MAX;
+        bool in_right_col = shifter_y_adc >= SHIFTER_COL_RIGHT_Y_MIN;
 
-        shifter_x = std::clamp(shifter_x, -1000, 1000);
+        bool gear1 = in_odd_row && in_left_col;
+        bool gear2 = in_even_row && in_left_col;
+        bool gear3 = in_odd_row && in_mid_col;
+        bool gear4 = in_even_row && in_mid_col;
+        bool gear5 = in_odd_row && in_right_col;
+        bool gear6 = in_even_row && in_right_col && !shifter_down;
+        bool reverse = in_even_row && in_right_col && shifter_down;
+        bool in_neutral = !(gear1 || gear2 || gear3 || gear4 || gear5 || gear6 || reverse);
 
-        shifter_y = std::clamp(shifter_y, -1000, 1000);
-
-        // Define thresholds for more precise detection
-        const int X_THRESHOLD = 400;  // Threshold for left/right detection
-        const int Y_THRESHOLD = 400;  // Threshold for up/down detection
-        const int NEUTRAL_ZONE = 200; // Smaller threshold for detecting neutral position
-
-        // Shifter layout for standard H-pattern:
-        //
-        //    Y-
-        //    ^
-        //    |
-        // 2     1
-        // |     |
-        // 4-----3---> X-
-        // |     |
-        // 6/R   5
-        // |
-        // R (with push down)
-        //
-        // Check if shifter is in neutral zone
-        bool in_neutral_x = abs(shifter_x) < NEUTRAL_ZONE;
-        bool in_neutral_y = abs(shifter_y) < NEUTRAL_ZONE;
-        bool in_neutral = in_neutral_x && in_neutral_y;
-
-        // Top row (gears 1-2)
-        bool gear1 = !in_neutral && shifter_y < -Y_THRESHOLD && shifter_x > X_THRESHOLD;   // Top-right
-        bool gear2 = !in_neutral && shifter_y < -Y_THRESHOLD && shifter_x < -X_THRESHOLD;  // Top-left
-
-        // Middle row (gears 3-4)
-        bool gear3 = !in_neutral && abs(shifter_y) <= Y_THRESHOLD && shifter_x > X_THRESHOLD;   // Middle-right
-        const int GEAR4_X_THRESHOLD = 750; // Extra margin from neutral for 4th gear
-        bool gear4 = !in_neutral && abs(shifter_y) <= Y_THRESHOLD && shifter_x < -GEAR4_X_THRESHOLD;  // Middle-left
-
-        // Bottom row (gears 5-6)
-        bool gear5 = !in_neutral && shifter_y > Y_THRESHOLD && shifter_x > X_THRESHOLD;   // Bottom-right without push down
-        bool gear6 = !in_neutral && shifter_y > Y_THRESHOLD && shifter_x < -X_THRESHOLD && !shifter_down;  // Bottom-left without push down
-
-        // Reverse (bottom-left with shifter pushed down)
-        bool reverse = !in_neutral && shifter_down && shifter_y > Y_THRESHOLD && shifter_x < -X_THRESHOLD;
-
-        // No need to check for conflicts since gear6 and reverse are in the same position
-        // but explicitly differentiated by the shifter_down state
+        int shifter_x = shifter_x_adc;
+        int shifter_y = shifter_y_adc;
 
         // Debugging output for shifter positions (debug level, ~1 s)
         if (counter % 500 == 0) {
