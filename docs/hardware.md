@@ -353,63 +353,50 @@ shifter PCB.
 
 ### Gear detection (`g27_wheel_task()` in `src/main.cpp`)
 
-The raw 12-bit readings are centred on a fixed neutral point and clamped:
+Gear positions are decoded directly from the raw 12-bit ADC readings (`0…4095`) using calibrated
+bounding boxes with unmapped neutral dead-gaps between rows and columns (commit `b3cd2d5`):
 
-```
-dx = clamp(adc_X − 2700, −1000, +1000)        // neutral_x = 2700
-dy = clamp(adc_Y − 2700, −1000, +1000)        // neutral_y = 2700
-```
+| Constant | 12-bit ADC | 8-bit HID (`adc >> 4`) | Meaning |
+| --- | ---: | ---: | --- |
+| `SHIFTER_ODD_X_MIN` | `3600` | `>= 225` | Top/odd row (1st, 3rd, 5th) |
+| `SHIFTER_EVEN_X_MAX` | `1360` | `<= 85` | Bottom/even row (2nd, 4th, 6th, R) |
+| `SHIFTER_COL_LEFT_Y_MAX` | `1760` | `<= 110` | Left column (1st, 2nd) |
+| `SHIFTER_COL_MID_Y_MIN` | `2080` | `130` | Middle column lower bound (3rd, 4th) |
+| `SHIFTER_COL_MID_Y_MAX` | `3040` | `190` | Middle column upper bound (3rd, 4th) |
+| `SHIFTER_COL_RIGHT_Y_MIN` | `3360` | `>= 210` | Right column (5th, 6th, R) |
 
-| Constant | Value | Meaning |
-| --- | ---: | --- |
-| `neutral_x`, `neutral_y` | 2700 | ADC value at neutral (both axes) |
-| `X_THRESHOLD` | 400 | \|dx\| needed for an odd/even gear |
-| `Y_THRESHOLD` | 400 | dy that separates the three gate columns |
-| `NEUTRAL_ZONE` | 200 | \|dx\| < 200 **and** \|dy\| < 200 → neutral, no gear |
-| `GEAR4_X_THRESHOLD` | **750** | 4th gear needs dx < −750 instead of −400 |
-
-| Gear | dy | dx | Push-down |
+| Gear | `shifter_y_adc` (column) | `shifter_x_adc` (row) | Push-down (`shifter_down`) |
 | :-: | --- | --- | --- |
-| 1 | dy < −400 | dx > +400 | – |
-| 2 | dy < −400 | dx < −400 | – |
-| 3 | −400 ≤ dy ≤ +400 | dx > +400 | – |
-| 4 | −400 ≤ dy ≤ +400 | **dx < −750** | – |
-| 5 | dy > +400 | dx > +400 | – |
-| 6 | dy > +400 | dx < −400 | **not** pressed |
-| R | dy > +400 | dx < −400 | pressed |
-
-Each gear also requires "not in the neutral zone". Positions that match no row (for example
-200 ≤ |dx| ≤ 400) report no gear, which the host treats as neutral.
-
-The same zones as a map. This is the stock G27 gate if +dx points towards the 1-3-5 row and +dy
-towards the 5-6 column. The ASCII drawing in `main.cpp` shows the same layout rotated by 90°.
+| 1 | `<= 1760` | `>= 3600` | – |
+| 2 | `<= 1760` | `<= 1360` | – |
+| 3 | `2080…3040` | `>= 3600` | – |
+| 4 | `2080…3040` | `<= 1360` | – |
+| 5 | `>= 3360` | `>= 3600` | – |
+| 6 | `>= 3360` | `<= 1360` | **not** pressed |
+| R | `>= 3360` | `<= 1360` | **pressed** |
 
 ```
-                      dy < −400             −400 ≤ dy ≤ +400            dy > +400
-
-   dx > +400              1                         3                        5
-                          │                         │                        │
-                          │                   ┌───────────┐                  │
-                          │                   │  NEUTRAL  │                  │
-   ───────────────────────┼───────────────────│ |dx|<200  │──────────────────┼────────
-                          │                   │ |dy|<200  │                  │
-                          │                   └───────────┘                  │
-                          │                         │                        │
-   dx < −400              2                         │                    6  (no push-down)
-                                                    │                    R  (push-down)
-   dx < −750                                        4
+                   shifter_y_adc (left → right)
+             <= 1760        2080…3040        >= 3360
+           ┌─────────┐     ┌─────────┐     ┌─────────┐
+  >= 3600  │    1    │     │    3    │     │    5    │   (odd row)
+           └────┬────┘     └────┬────┘     └────┬────┘
+                │   unmapped    │   unmapped    │        (neutral dead-gap)
+                ├───────────────┼───────────────┤
+                │   dead-gap    │   dead-gap    │
+           ┌────┴────┐     ┌────┴────┐     ┌────┴────┐
+  <= 1360  │    2    │     │    4    │     │  6 / R  │   (even row)
+           └─────────┘     └─────────┘     └─────────┘
 ```
 
-**Why 4th gear has a bigger margin:** gear 4 is in the middle column, straight below neutral. A small
-backward drift of the stick at rest could cross dx = −400 and report a false 4th gear. Commit `185e7a7`
-moved that threshold to −750 (`GEAR4_X_THRESHOLD`).
+**Why unmapped dead-gaps:** any `(X, Y)` reading outside the six boxes (the horizontal band
+`1361…3599` and the vertical gaps `1761…2079` and `3041…3359`) stays in neutral. This eliminates
+false gears when resting in neutral or moving diagonally across gates.
 
-**Raw values in the HID report:** bytes 8 and 9 carry the raw shifter X/Y as `adc >> 4` (0…255).
-Neutral 2700 is ≈ 168 (0xA8). You can recalibrate from a HID dump without a debug build. The firmware
+**Raw values in the HID report:** bytes 8 and 9 carry the raw shifter X/Y as `adc >> 4` (`0…255`),
+so you can capture a full 60 s HID dump and recalibrate the boxes without a debug build. The firmware
 also logs `Shifter: X=… Y=…` with `ESP_LOGD` about once per second, but with the current sdkconfig
 (`CONFIG_LOG_MAXIMUM_LEVEL=3`, INFO) that line is compiled out.
-
----
 
 ## 7. USB and dev-board connections
 

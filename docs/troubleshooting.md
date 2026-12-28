@@ -110,9 +110,10 @@ The companion UI opens the UART read-only, without touching DTR/RTS (no `HUPCL`)
 
 ## Wrong or false gears (especially 4th)
 
-* Neutral is hard-coded at ADC 2700 on both axes. Gears need |dx| > 400 (4th: dx < −750) and the
-  neutral zone is ±200. See [hardware.md §6](hardware.md#6-h-pattern-shifter).
-* Check the real neutral from the HID report: bytes 8/9 carry `adc >> 4`, so 2700 ≈ 168 (0xA8). The
+* Gears use calibrated 12-bit ADC bounding boxes (`SHIFTER_ODD_X_MIN=3600`, `SHIFTER_EVEN_X_MAX=1360`,
+  columns `<=1760`, `2080…3040`, `>=3360`) with unmapped neutral dead-gaps in between. See
+  [hardware.md §6](hardware.md#6-h-pattern-shifter).
+* Check your shifter's real pot ranges from the HID report: bytes 8/9 carry `adc >> 4` (0…255). The
   firmware's `Shifter: X=… Y=…` debug log is compiled out at the current log level
   (`CONFIG_LOG_MAXIMUM_LEVEL=3`).
 * Shifter Y is on GPIO10, which is also configured as the wheel buttons' CLK_INH. See
